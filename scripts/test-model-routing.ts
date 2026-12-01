@@ -61,23 +61,20 @@ const assert = {
 const route = (model: string, effort?: string) => getAntigravityRequestModelId(model, effort);
 
 const routeCases: Array<[string, string | undefined, string]> = [
-	["gemini-3.8-flash", undefined, "gemini-3.8-flash-low"],
-	["gemini-3.8-flash", "off", "gemini-3.8-flash-low"],
-	["gemini-3.8-flash", "minimal", "gemini-3.8-flash-low"],
-	["gemini-3.8-flash", "low", "gemini-3.8-flash-low"],
-	["gemini-3.8-flash", "medium", "gemini-3.8-flash-medium"],
-	["gemini-3.8-flash", "high", "gemini-3.8-flash-high"],
-	["gemini-3.8-flash", "xhigh", "gemini-3.8-flash-high"],
 	["gemini-4-hydrogen", undefined, "gemini-4-hydrogen-low"],
 	["gemini-4-hydrogen", "off", "gemini-4-hydrogen-low"],
 	["gemini-4-hydrogen", "low", "gemini-4-hydrogen-low"],
 	["gemini-4-hydrogen", "medium", "gemini-4-hydrogen-medium"],
 	["gemini-4-hydrogen", "high", "gemini-4-hydrogen-high"],
 	["gemini-4-hydrogen", "xhigh", "gemini-4-hydrogen-xhigh"],
-	["claude-sonnet-4-6", "xhigh", "claude-sonnet-4-6"],
-	["claude-opus-4-6", "high", "claude-opus-4-6-thinking"],
-	["gpt-oss-120b", "high", "gpt-oss-120b-medium"],
+	["gemini-3.5-flash-lite", undefined, "gemini-3.5-flash-lite"],
+	["gemini-3.5-flash-lite", "off", "gemini-3.5-flash-lite"],
+	["gemini-3.5-flash-lite", "high", "gemini-3.5-flash-lite"],
 	// Retired models pass through as-is (no static routing)
+	["gemini-3.8-flash", "low", "gemini-3.8-flash"],
+	["claude-sonnet-4-6", "xhigh", "claude-sonnet-4-6"],
+	["claude-opus-4-6", "high", "claude-opus-4-6"],
+	["gpt-oss-120b", "high", "gpt-oss-120b"],
 	["gemini-3.7-flash", "low", "gemini-3.7-flash"],
 	["gemini-3.1-pro", "high", "gemini-3.1-pro"],
 	["unknown-model", "high", "unknown-model"],
@@ -89,11 +86,8 @@ for (const [model, effort, expected] of routeCases) {
 
 const modelIds = new Set(ANTIGRAVITY_MODELS.map((model) => model.id));
 const expectedModels = [
-	"gemini-3.8-flash",
 	"gemini-4-hydrogen",
-	"claude-opus-4-6",
-	"claude-sonnet-4-6",
-	"gpt-oss-120b",
+	"gemini-3.5-flash-lite",
 ];
 assert.equal(
 	modelIds.size,
@@ -105,11 +99,8 @@ for (const expected of expectedModels) {
 }
 
 const expectedThinkingLevels: Record<string, string[]> = {
-	"gemini-3.8-flash": ["low", "medium", "high"],
 	"gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
-	"claude-opus-4-6": ["high"],
-	"claude-sonnet-4-6": ["high"],
-	"gpt-oss-120b": ["medium"],
+	"gemini-3.5-flash-lite": ["high"],
 };
 for (const configuredModel of ANTIGRAVITY_MODELS) {
   const map = configuredModel.thinkingLevelMap;
@@ -833,11 +824,15 @@ assert.equal(imgPart.inlineData.data, "/9j/4AAQSkZJRg==");
 assert.equal(imgPart.inlineData.mimeType, "image/jpeg");
 
 // Test max output token limits per runtime model
+assert.equal(getMaxOutputTokens("gemini-3.5-flash-lite", "gemini-3.5-flash-lite"), 65536);
 assert.equal(getMaxOutputTokens("gemini-3.8-flash", "gemini-3.8-flash-low"), 65536);
 assert.equal(getMaxOutputTokens("gemini-3.7-flash", "gemini-3.7-flash-tiered"), 65536);
 assert.equal(getMaxOutputTokens("gemini-3.6-flash", "gemini-3.6-flash-low"), 65536);
 assert.equal(getMaxOutputTokens("gemini-3.1-pro", "gemini-3.1-pro-low"), 65535);
 assert.equal(getMaxOutputTokens("claude-sonnet-4-6", "claude-sonnet-4-6"), 64000);
+assert.equal(getMaxOutputTokens("claude-opus-5-5", "claude-opus-5-5"), 128000);
+assert.equal(getMaxOutputTokens("claude-sonnet-5-5", "claude-sonnet-5-5"), 128000);
+assert.equal(getMaxOutputTokens("claude-opus-5-5"), 128000);
 assert.equal(getMaxOutputTokens("gpt-oss-120b", "gpt-oss-120b-medium"), 32768);
 assert.equal(getMaxOutputTokens("gemini-4-hydrogen", "gemini-4-hydrogen-high"), 262144);
 assert.equal(getMaxOutputTokens("gemini-4-hydrogen", "gemini-4-hydrogen-xhigh"), 262144);
@@ -890,6 +885,17 @@ const reqD = buildRequest(
   "gemini-3.1-pro-low",
 );
 assert.equal(reqD.request.generationConfig?.maxOutputTokens, 65535);
+
+// Case D2: Claude 5.5 allows 128000 maxOutputTokens (not clamped to legacy 64000)
+const claude55Model = { ...model, id: "claude-opus-5-5", maxTokens: 128000 };
+const reqClaude55 = buildRequest(
+  claude55Model,
+  dummyContext,
+  "test-proj",
+  { maxTokens: 128000 },
+  "claude-opus-5-5",
+);
+assert.equal(reqClaude55.request.generationConfig?.maxOutputTokens, 128000);
 
 // Case E: Gemini models send thinkingBudget (high: -1, medium: 4000, low: 1000, off: 0)
 const flash38Model = { ...model, id: "gemini-3.8-flash", maxTokens: 65536 };
@@ -1401,13 +1407,13 @@ assert.match(
   /You are Antigravity/,
 );
 
-// Retired gemini-3.7-flash no longer in ANTIGRAVITY_MODELS; verify via costForModelId
-const flashCost = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-3.8-flash")?.cost;
-assert.equal(flashCost?.input, 0.75);
-assert.equal(flashCost?.output, 3.75);
-const opusCost = ANTIGRAVITY_MODELS.find((m) => m.id === "claude-opus-4-6")?.cost;
-assert.equal(opusCost?.input, 5);
-assert.equal(opusCost?.output, 25);
+// Retired models no longer in ANTIGRAVITY_MODELS; verify cold-start seed pricing
+const hydrogenCost = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-hydrogen")?.cost;
+assert.equal(hydrogenCost?.input, 1.5);
+assert.equal(hydrogenCost?.output, 7.5);
+const flashLiteCost = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-3.5-flash-lite")?.cost;
+assert.equal(flashLiteCost?.input, 0.3);
+assert.equal(flashLiteCost?.output, 2.5);
 
 // Wire fingerprint: User-Agent format (pure agy CLI)
 assert.equal(
@@ -1484,14 +1490,15 @@ const envSubsequentWithOverride = antigravityRequestEnvelope("gemini-3.7-flash-h
 assert.equal(envSubsequentWithOverride.labels.last_execution_id, "custom-id-on-step-2");
 
 // 2. buildRequest wire labels across models
-const claudeSonnetModel = ANTIGRAVITY_MODELS.find((m) => m.id === "claude-sonnet-4-6")!;
-const claudeOpusModel = ANTIGRAVITY_MODELS.find((m) => m.id === "claude-opus-4-6")!;
-const gptOssModel = ANTIGRAVITY_MODELS.find((m) => m.id === "gpt-oss-120b")!;
+const claudeSonnetModel = { ...model, id: "claude-sonnet-4-6" } as typeof model;
+const claudeOpusModel = { ...model, id: "claude-opus-4-6" } as typeof model;
+const gptOssModel = { ...model, id: "gpt-oss-120b", maxTokens: 32768 } as typeof model;
 // Retired models: construct inline fixtures instead of ANTIGRAVITY_MODELS lookups
 const pro31Model = { ...model, id: "gemini-3.1-pro", maxTokens: 65535 } as typeof model;
+const hydrogenModel = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-hydrogen")!;
 
 const reqFlash38 = buildRequest(
-  ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-3.8-flash")!,
+  { ...model, id: "gemini-3.8-flash", maxTokens: 65536 } as typeof model,
   dummyContext,
   "test-proj",
   {},
@@ -1507,18 +1514,18 @@ assert.match(reqFlash38.requestId, /\/1$/);
 
 // Multi-session isolation: two independent chats on the same account
 const reqChatA_1 = buildRequest(
-  ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-3.8-flash")!,
+  hydrogenModel,
   dummyContext,
   "test-proj",
   { sessionId: "chat-session-A" },
-  "gemini-3.8-flash-high",
+  "gemini-4-hydrogen-high",
 );
 const reqChatB_1 = buildRequest(
-  ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-3.8-flash")!,
+  hydrogenModel,
   dummyContext,
   "test-proj",
   { sessionId: "chat-session-B" },
-  "gemini-3.8-flash-high",
+  "gemini-4-hydrogen-high",
 );
 assert.notEqual(reqChatA_1.request.labels?.trajectory_id, reqChatB_1.request.labels?.trajectory_id);
 assert.equal(reqChatA_1.request.labels?.last_execution_id, undefined);
@@ -1533,18 +1540,18 @@ const multiTurnContext = {
   ],
 };
 const reqChatA_2 = buildRequest(
-  ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-3.8-flash")!,
+  hydrogenModel,
   multiTurnContext,
   "test-proj",
   { sessionId: "chat-session-A" },
-  "gemini-3.8-flash-high",
+  "gemini-4-hydrogen-high",
 );
 const reqChatB_2 = buildRequest(
-  ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-3.8-flash")!,
+  hydrogenModel,
   multiTurnContext,
   "test-proj",
   { sessionId: "chat-session-B" },
-  "gemini-3.8-flash-high",
+  "gemini-4-hydrogen-high",
 );
 assert.ok(reqChatA_2.request.labels?.last_execution_id);
 assert.ok(reqChatB_2.request.labels?.last_execution_id);

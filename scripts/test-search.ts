@@ -175,14 +175,18 @@ async function testGoogleGroundingDetails() {
 }
 
 async function testSearchModelResolution() {
-  assert(resolveSearchModel() === "gemini-3.8-flash-tiered", "Default search model is gemini-3.8-flash-tiered");
+  assert(resolveSearchModel() === "gemini-4-hydrogen-low", "Default search model is gemini-4-hydrogen-low");
   assert(
-    resolveSearchModel("gemini-3.8-flash") === "gemini-3.8-flash-tiered",
-    "Maps gemini-3.8-flash to tiered",
+    resolveSearchModel("gemini-3.8-flash") === "gemini-4-hydrogen-low",
+    "Maps retired gemini-3.8-flash to gemini-4-hydrogen-low",
   );
   assert(
-    resolveSearchModel("gemini-3.7-flash") === "gemini-3.8-flash-tiered",
-    "Maps legacy gemini-3.7-flash to tiered",
+    resolveSearchModel("gemini-3.8-flash-tiered") === "gemini-4-hydrogen-low",
+    "Maps retired gemini-3.8-flash-tiered to gemini-4-hydrogen-low",
+  );
+  assert(
+    resolveSearchModel("gemini-3.7-flash") === "gemini-4-hydrogen-low",
+    "Maps legacy gemini-3.7-flash to gemini-4-hydrogen-low",
   );
   assert(
     resolveSearchModel("custom-model") === "custom-model",
@@ -368,7 +372,7 @@ async function testSearchRidesSharedTransport() {
 
     assert(endpoints.length === 3, `walked all three endpoints, got ${endpoints.length}`);
     assert(result.text === "the whole answer", `no partial text leaked, got: ${result.text}`);
-    assert(result.model === "gemini-3.8-flash-tiered", "keeps the preferred model");
+    assert(result.model === "gemini-4-hydrogen-low", "keeps the preferred model");
     assert(result.sources.length === 1, "grounding still becomes sources");
     assert(
       !updates.some((text) => text.includes("half an answer the whole answer")),

@@ -227,6 +227,8 @@ function buildModelMatchRegex(requestedId: string): RegExp {
   if (req.includes("claude-opus-4-6")) return /claude.*opus.*4\.6/i;
   if (req.includes("claude-sonnet-4-6")) return /claude.*sonnet.*4\.6/i;
   if (req.includes("gpt-oss-120b")) return /gpt.*oss.*120b/i;
+  if (req.includes("claude-opus-5-5")) return /claude.*opus.*5\.5/i;
+  if (req.includes("claude-sonnet-5-5")) return /claude.*sonnet.*5\.5/i;
   if (req === "gemini-3.1-pro-low") return /gemini[- ]3\.1[- ]pro \(low\)/i;
   if (req === "gemini-3.1-pro-high" || req === "gemini-pro-agent")
     return /gemini[- ]3\.1[- ]pro \(high\)/i;
@@ -328,7 +330,9 @@ async function fetchAvailableRuntimeModelUncached(
       setLastEndpoint(endpoint);
       const data: unknown = await res.json();
       if (isRecord(data) && isRecord(data.models)) {
-        registerDiscoveredModelEnums(data.models as Record<string, { model?: unknown }>);
+        registerDiscoveredModelEnums(
+          data.models as Record<string, { model?: unknown; maxOutputTokens?: unknown }>,
+        );
       }
       const labels = [...new Set(collectModelLabels(data))].slice(0, 16);
       if (labels.length) lastLabels = labels.join(",");
@@ -445,7 +449,9 @@ export function mergeAvailableModelsResults(
     const data = result.data;
     if (isRecord(data) && isRecord(data.models)) {
       Object.assign(mergedModels, data.models);
-      registerDiscoveredModelEnums(data.models as Record<string, { model?: unknown }>);
+      registerDiscoveredModelEnums(
+        data.models as Record<string, { model?: unknown; maxOutputTokens?: unknown }>,
+      );
     }
     if (isRecord(data) && Array.isArray(data.imageGenerationModelIds)) {
       for (const id of data.imageGenerationModelIds) {

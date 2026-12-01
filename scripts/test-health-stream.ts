@@ -133,7 +133,7 @@ console.log("PASS hard quota and empty stream share one account-change budget");
 // With retired fallback models removed, a 404 on the only runtime candidate
 // is a terminal error that stops without account rotation.
 await fixture(async (f) => {
-  const primary = "gemini-3.8-flash";
+  const primary = "gemini-4-hydrogen-low";
   process.env.ANTIGRAVITY_RUNTIME_MODEL = primary;
   const models: string[] = [];
   const result = await request(f, (_token, attempt, init) => {

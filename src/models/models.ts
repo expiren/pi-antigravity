@@ -3,13 +3,7 @@ import type { AntigravityRouting, ThinkingWire } from "../types/types.js";
 import { ThinkingEffort } from "../types/enums.js";
 import type { AntigravityCatalog } from "./grouping.js";
 import { ANTIGRAVITY_IMAGE_MODELS } from "./image-catalog.js";
-import {
-  claudeOpusCost,
-  claudeSonnetCost,
-  gemini38FlashCost,
-  gemini4HydrogenCost,
-  gptOssCost,
-} from "./pricing.js";
+import { gemini4HydrogenCost, geminiFlashLiteCost } from "./pricing.js";
 
 export const PROVIDER_ID = "antigravity";
 export const PROVIDER_NAME = "Antigravity";
@@ -17,48 +11,10 @@ export const PROVIDER_NAME = "Antigravity";
 /**
  * Public selectable model IDs -> backend request model IDs by thinking effort.
  *
- * Catalog mirrors `agy models` (Antigravity CLI), which currently advertises:
- * - Gemini 3.8 Flash (Low / Medium / High)
- * - Claude Sonnet 4.6 (Thinking)
- * - Claude Opus 4.6 (Thinking)
- * - GPT-OSS 120B (Medium)
- *
- * Retired models (3.7/3.6/3.5 Flash, 3.1 Pro) are discovered dynamically when
- * the backend re-enables them; they are no longer statically seeded.
+ * Cold-start offline seeds cover live models (`gemini-4-hydrogen`, `gemini-3.5-flash-lite`);
+ * full live catalog entries are discovered dynamically via `fetchAvailableModels`.
  */
 export const ANTIGRAVITY_ROUTING: Record<string, AntigravityRouting> = {
-  "claude-opus-4-6": {
-    routing: {
-      minimal: "claude-opus-4-6-thinking",
-      low: "claude-opus-4-6-thinking",
-      medium: "claude-opus-4-6-thinking",
-      high: "claude-opus-4-6-thinking",
-    },
-    defaultRequestId: "claude-opus-4-6-thinking",
-  },
-  // Live fetchAvailableModels exposes `claude-sonnet-4-6` (display: Thinking), not a separate *-thinking id.
-  "claude-sonnet-4-6": {
-    off: "claude-sonnet-4-6",
-    routing: {
-      minimal: "claude-sonnet-4-6",
-      low: "claude-sonnet-4-6",
-      medium: "claude-sonnet-4-6",
-      high: "claude-sonnet-4-6",
-      xhigh: "claude-sonnet-4-6",
-    },
-    defaultRequestId: "claude-sonnet-4-6",
-  },
-  "gemini-3.8-flash": {
-    off: "gemini-3.8-flash-low",
-    routing: {
-      minimal: "gemini-3.8-flash-low",
-      low: "gemini-3.8-flash-low",
-      medium: "gemini-3.8-flash-medium",
-      high: "gemini-3.8-flash-high",
-      xhigh: "gemini-3.8-flash-high",
-    },
-    defaultRequestId: "gemini-3.8-flash-low",
-  },
   "gemini-4-hydrogen": {
     off: "gemini-4-hydrogen-low",
     routing: {
@@ -70,15 +26,16 @@ export const ANTIGRAVITY_ROUTING: Record<string, AntigravityRouting> = {
     },
     defaultRequestId: "gemini-4-hydrogen-low",
   },
-  "gpt-oss-120b": {
-    off: "gpt-oss-120b-medium",
+  "gemini-3.5-flash-lite": {
+    off: "gemini-3.5-flash-lite",
     routing: {
-      minimal: "gpt-oss-120b-medium",
-      low: "gpt-oss-120b-medium",
-      medium: "gpt-oss-120b-medium",
-      high: "gpt-oss-120b-medium",
+      minimal: "gemini-3.5-flash-lite",
+      low: "gemini-3.5-flash-lite",
+      medium: "gemini-3.5-flash-lite",
+      high: "gemini-3.5-flash-lite",
+      xhigh: "gemini-3.5-flash-lite",
     },
-    defaultRequestId: "gpt-oss-120b-medium",
+    defaultRequestId: "gemini-3.5-flash-lite",
   },
 };
 
@@ -118,26 +75,40 @@ export const RUNTIME_MAX_OUTPUT_TOKENS: Record<string, number> = {
   "gemini-3.1-pro-low": 65535,
   "gemini-3.1-pro-high": 65535,
   "gemini-pro-agent": 65535,
+  "gemini-3.5-flash-lite": 65536,
   "claude-opus-4-6": 64000,
   "claude-opus-4-6-thinking": 64000,
   "claude-sonnet-4-6": 64000,
+  "claude-opus-5-5": 128000,
+  "claude-opus-5-5-thinking": 128000,
+  "claude-sonnet-5-5": 128000,
+  "claude-sonnet-5-5-thinking": 128000,
   "gpt-oss-120b": 32768,
   "gpt-oss-120b-medium": 32768,
 };
 
+const discoveredMaxOutputTokensCache = new Map<string, number>();
+
 export function getMaxOutputTokens(modelId: string, runtimeModel?: string): number {
+  if (runtimeModel) {
+    const discoveredRuntime = discoveredMaxOutputTokensCache.get(runtimeModel);
+    if (discoveredRuntime !== undefined) return discoveredRuntime;
+  }
+  const discoveredModel = discoveredMaxOutputTokensCache.get(modelId);
+  if (discoveredModel !== undefined) return discoveredModel;
   if (runtimeModel && RUNTIME_MAX_OUTPUT_TOKENS[runtimeModel] !== undefined) {
     return RUNTIME_MAX_OUTPUT_TOKENS[runtimeModel];
   }
   if (RUNTIME_MAX_OUTPUT_TOKENS[modelId] !== undefined) {
     return RUNTIME_MAX_OUTPUT_TOKENS[modelId];
   }
-  if (runtimeModel) {
-    if (runtimeModel.startsWith("claude-")) return 64000;
-    if (runtimeModel.startsWith("gpt-oss-")) return 32768;
-    if (runtimeModel.startsWith("gemini-3.1-pro") || runtimeModel === "gemini-pro-agent")
-      return 65535;
-    if (runtimeModel.startsWith("gemini-")) return 65536;
+  const target = runtimeModel || modelId;
+  if (target) {
+    if (/^claude-.*-4(?:[-.]|$)/i.test(target)) return 64000;
+    if (target.startsWith("claude-")) return 128000;
+    if (target.startsWith("gpt-oss-")) return 32768;
+    if (target.startsWith("gemini-3.1-pro") || target === "gemini-pro-agent") return 65535;
+    if (target.startsWith("gemini-")) return 65536;
   }
   return 8192;
 }
@@ -146,19 +117,6 @@ const geminiInputLimits: ProviderModelConfig["inputLimits"] = {
   maxRequestBytes: 20971520,
   images: {
     maxPerRequest: 3600,
-    resize: {
-      maxWidth: 2000,
-      maxHeight: 2000,
-      maxBytes: 4718592,
-      jpegQuality: 80,
-    },
-  },
-};
-
-const claudeInputLimits: ProviderModelConfig["inputLimits"] = {
-  maxRequestBytes: 33554432,
-  images: {
-    maxPerRequest: 600,
     resize: {
       maxWidth: 2000,
       maxHeight: 2000,
@@ -221,19 +179,8 @@ const thinkingLevelMaps = {
   Extract<ProviderModelConfig, { reasoning: boolean }>["thinkingLevelMap"]
 >;
 
-/** Same set as `agy models`, collapsed to public Pi model IDs. */
+/** Cold-start selectable public Pi model seeds. */
 export const ANTIGRAVITY_MODELS: ProviderModelConfig[] = [
-  {
-    id: "gemini-3.8-flash",
-    name: "Gemini 3.8 Flash (Antigravity)",
-    reasoning: true,
-    thinkingLevelMap: thinkingLevelMaps.lowMediumHigh,
-    input: ["text", "image"],
-    inputLimits: geminiInputLimits,
-    cost: gemini38FlashCost,
-    contextWindow: 1048576,
-    maxTokens: 65536,
-  },
   {
     id: "gemini-4-hydrogen",
     name: "Gemini 4 Hydrogen (Antigravity)",
@@ -246,36 +193,15 @@ export const ANTIGRAVITY_MODELS: ProviderModelConfig[] = [
     maxTokens: 262144,
   },
   {
-    id: "claude-opus-4-6",
-    name: "Claude Opus 4.6 (Antigravity)",
+    id: "gemini-3.5-flash-lite",
+    name: "Gemini 3.5 Flash Lite (Antigravity)",
     reasoning: true,
     thinkingLevelMap: thinkingLevelMaps.thinking,
     input: ["text", "image"],
-    inputLimits: claudeInputLimits,
-    cost: claudeOpusCost,
-    contextWindow: 250000,
-    maxTokens: 64000,
-  },
-  {
-    id: "claude-sonnet-4-6",
-    name: "Claude Sonnet 4.6 (Antigravity)",
-    reasoning: true,
-    thinkingLevelMap: thinkingLevelMaps.thinking,
-    input: ["text", "image"],
-    inputLimits: claudeInputLimits,
-    cost: claudeSonnetCost,
-    contextWindow: 200000,
-    maxTokens: 64000,
-  },
-  {
-    id: "gpt-oss-120b",
-    name: "GPT-OSS 120B (Antigravity)",
-    reasoning: true,
-    thinkingLevelMap: thinkingLevelMaps.medium,
-    input: ["text"],
-    cost: gptOssCost,
-    contextWindow: 131072,
-    maxTokens: 32768,
+    inputLimits: geminiInputLimits,
+    cost: geminiFlashLiteCost,
+    contextWindow: 1048576,
+    maxTokens: 65536,
   },
 ];
 
@@ -349,15 +275,12 @@ export function getAntigravityRequestModelId(modelId: string, effort: string | u
  * If the requested runtime model is unavailable, provide a fallback runtime
  * model ID that is currently live.  Returns undefined when no fallback exists.
  *
- * Retired cascade targets (3.7/3.6/3.5 Flash, 3.1 Pro) are removed;
- * gemini-3.8-flash has no same-generation fallback.
+ * Retired cascade targets are removed; no cross-generation fallback exists.
  */
 export function getFallbackRuntimeModel(
   _runtimeModel: string,
   _effort?: string,
 ): string | undefined {
-  // All prior fallback targets (gemini-3.7-flash, gemini-3.6-flash) are retired.
-  // gemini-3.8-flash is the only live Gemini Flash; no cross-generation fallback.
   return undefined;
 }
 
@@ -405,6 +328,10 @@ export const ANTIGRAVITY_MODEL_ENUM: Record<string, string> = {
   "claude-sonnet-4-6": "MODEL_PLACEHOLDER_M35",
   "claude-opus-4-6": "MODEL_PLACEHOLDER_M26",
   "claude-opus-4-6-thinking": "MODEL_PLACEHOLDER_M26",
+  "claude-opus-5-5": "MODEL_PLACEHOLDER_M538",
+  "claude-opus-5-5-thinking": "MODEL_PLACEHOLDER_M538",
+  "claude-sonnet-5-5": "MODEL_PLACEHOLDER_M539",
+  "claude-sonnet-5-5-thinking": "MODEL_PLACEHOLDER_M539",
   // GPT-OSS
   "gpt-oss-120b": "MODEL_OPENAI_GPT_OSS_120B_MEDIUM",
   "gpt-oss-120b-medium": "MODEL_OPENAI_GPT_OSS_120B_MEDIUM",
@@ -419,14 +346,21 @@ export function registerModelEnum(wireModelId: string, modelEnum: string): void 
   }
 }
 
-/** Register batch of discovered model enums from fetchAvailableModels raw models dictionary. */
+/** Register batch of discovered model enums and output limits from fetchAvailableModels. */
 export function registerDiscoveredModelEnums(
-  models: Record<string, { model?: unknown }> | undefined,
+  models: Record<string, { model?: unknown; maxOutputTokens?: unknown }> | undefined,
 ): void {
   if (!models) return;
   for (const [wireId, info] of Object.entries(models)) {
     if (typeof info?.model === "string" && info.model) {
       modelEnumCache.set(wireId, info.model);
+    }
+    if (
+      typeof info?.maxOutputTokens === "number" &&
+      Number.isFinite(info.maxOutputTokens) &&
+      info.maxOutputTokens > 0
+    ) {
+      discoveredMaxOutputTokensCache.set(wireId, info.maxOutputTokens);
     }
   }
 }
@@ -457,6 +391,7 @@ export function restoreDynamicModelEnums(modelEnums: Record<string, string>): vo
 
 export function clearModelEnumCache(): void {
   modelEnumCache.clear();
+  discoveredMaxOutputTokensCache.clear();
 }
 
 export function getThinkingConfig(

@@ -42,9 +42,9 @@ try {
 		expect(AnalyzeFileSchema.properties.instruction.maxLength).toBe(MAX_INSTRUCTION_CHARS);
 		process.env.ANTIGRAVITY_SEARCH_MODEL = "claude-other";
 		process.env.ANTIGRAVITY_RUNTIME_MODEL = "claude-other";
-		expect(resolveAnalysisModel()).toBe("gemini-3.8-flash-tiered");
-		process.env.ANTIGRAVITY_ANALYSIS_MODEL = "gemini-3.8-flash-low";
-		expect(resolveAnalysisModel()).toBe("gemini-3.8-flash-low");
+		expect(resolveAnalysisModel()).toBe("gemini-4-hydrogen-low");
+		process.env.ANTIGRAVITY_ANALYSIS_MODEL = "gemini-3.5-flash-lite";
+		expect(resolveAnalysisModel()).toBe("gemini-3.5-flash-lite");
 		for (const model of ["claude-opus-4-6", "gemini-3-pro-image", "https://evil.example"]) {
 			process.env.ANTIGRAVITY_ANALYSIS_MODEL = model;
 			expect(() => resolveAnalysisModel()).toThrow(/Gemini/);
@@ -65,7 +65,7 @@ try {
 			const updates: unknown[] = [];
 			const result = await run({ path: name, instruction: "Only task-specific output", onUpdate: (update) => updates.push(update) });
 			expect(auth).toBe("Bearer test-token");
-			expect(body.model).toBe("gemini-3.8-flash-tiered");
+			expect(body.model).toBe("gemini-4-hydrogen-low");
 			expect(body.project).toBe("test-project");
 			expect(body.request.tools).toBeUndefined();
 			expect(body.request.contents).toEqual([{
@@ -330,7 +330,7 @@ try {
 		};
 		const updates: unknown[] = [];
 		const result = await run({ onUpdate: (update) => updates.push(update) });
-		expect(models).toEqual(["gemini-3.8-flash-tiered", "gemini-3.8-flash-tiered"]);
+		expect(models).toEqual(["gemini-4-hydrogen-low", "gemini-4-hydrogen-low"]);
 		expect(result.content[0].text).toBe("final answer");
 		expect(JSON.stringify(updates)).not.toContain("abandoned");
 		expect(JSON.stringify(updates)).toContain("Retrying analysis request");
@@ -343,7 +343,7 @@ try {
 			return new Response("Resource exhausted", { status: 429 });
 		};
 		await expect(run()).rejects.toThrow(/File analysis failed \(429\)/);
-		expect(models).toEqual(Array(3).fill("gemini-3.8-flash-tiered"));
+		expect(models).toEqual(Array(3).fill("gemini-4-hydrogen-low"));
 	});
 
 	await check("HTTP/SSE failures are redacted and not returned as analyses", async () => {

@@ -1295,7 +1295,7 @@ export function friendlyAntigravityError(status: number | undefined, text: strin
 	}
 	if (status === 404) {
 		if (/Requested entity was not found/i.test(msg)) {
-			return "This model is not available right now. Next: switch to gemini-3.8-flash, claude-sonnet-4-6, or another working model.";
+			return "This model is not available right now. Next: switch to gemini-4-hydrogen or another working model.";
 		}
 		return `Antigravity could not find the requested resource. Next: retry or switch models. Backend said: ${msg}`;
 	}
@@ -1849,10 +1849,12 @@ export function streamAntigravity(
 			});
 			setLastProjectId(projectId);
 
+			let triedDynamicDiscovery = false;
 			let initialRuntimeModel = baseRuntimeModel;
 			// Skip pre-flight model discovery for known static models to optimize TTFT latency.
 			// Dynamic lookup is only needed for unmapped custom models.
 			if (!isKnownModel && !antigravityEnv("RUNTIME_MODEL")) {
+				triedDynamicDiscovery = true;
 				const dynamic = await fetchAvailableRuntimeModel(creds.token, projectId, baseRuntimeModel);
 				if (dynamic?.id && /^(gemini-|claude-|gpt-oss-)/i.test(dynamic.id)) {
 					initialRuntimeModel = dynamic.id;
@@ -1935,7 +1937,8 @@ export function streamAntigravity(
 							if (candIdx + 1 < runtimeCandidates.length) {
 								continue;
 							}
-							if (isKnownModel && candIdx === runtimeCandidates.length - 1) {
+							if (!triedDynamicDiscovery && candIdx === runtimeCandidates.length - 1) {
+								triedDynamicDiscovery = true;
 								const dynamic = await fetchAvailableRuntimeModel(
 									creds.token,
 									projectId,

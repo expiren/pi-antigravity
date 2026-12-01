@@ -288,6 +288,7 @@ export type ModelInfoRaw = {
   supportsThinking?: unknown;
   supportsImages?: unknown;
   recommended?: unknown;
+  maxOutputTokens?: unknown;
   quotaInfo?: {
     remainingFraction?: unknown;
     resetTime?: unknown;

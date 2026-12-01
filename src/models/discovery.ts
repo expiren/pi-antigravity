@@ -10,7 +10,14 @@ import { DEFAULT_ENDPOINT, fetchAvailableModelsCatalog, parseApiKey } from "../c
 import { ANTIGRAVITY_API } from "../types/types.js";
 import { costForModelId, type PricingResolver } from "./pricing.js";
 import { antigravityEnv, isRecord } from "../utils/util.js";
-import { buildAntigravityCatalog, isDisabledModel, isExcludedModel, resolvedCatalog, type AntigravityCatalog } from "./grouping.js";
+import {
+  RETIRED_MODEL_IDS,
+  buildAntigravityCatalog,
+  isDisabledModel,
+  isExcludedModel,
+  resolvedCatalog,
+  type AntigravityCatalog,
+} from "./grouping.js";
 import {
   ANTIGRAVITY_IMAGE_API,
   buildAntigravityImageModels,
@@ -57,7 +64,11 @@ export function hydrateAntigravityCatalog(stored: unknown): number {
   if (!isRecord(persisted)) return 0;
 
   if (isStringMap(persisted.modelEnums)) restoreDynamicModelEnums(persisted.modelEnums);
-  if (isCatalog(persisted.catalog)) applyAntigravityCatalog(stripUnavailableModels(persisted.catalog));
+  if (isCatalog(persisted.catalog)) {
+    const cleaned = stripUnavailableModels(persisted.catalog);
+    if (cleaned.models.length === 0) return 0;
+    applyAntigravityCatalog(cleaned);
+  }
   return typeof persisted.checkedAt === "number" && persisted.checkedAt > 0
     ? persisted.checkedAt
     : 0;
@@ -155,14 +166,6 @@ function apiKeyFromCredential(credential: Credential | undefined): string | unde
   }
   return undefined;
 }
-
-/** Retired public IDs that should not survive in stale caches. */
-const RETIRED_MODEL_IDS = new Set([
-	"gemini-3.1-pro",
-	"gemini-3.5-flash",
-	"gemini-3.6-flash",
-	"gemini-3.7-flash",
-]);
 
 /** Drop disabled, retired, and tier-gated models from a stale persisted catalog. */
 function stripUnavailableModels(catalog: AntigravityCatalog): AntigravityCatalog {

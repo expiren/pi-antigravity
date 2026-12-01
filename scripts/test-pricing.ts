@@ -105,10 +105,10 @@ sessionACost = undefined;
 assert.equal(sessionA("gemini-4-argon")?.input, 2);
 assert.equal(sessionB("gemini-4-argon")?.input, 9, "another session remains attached");
 
-const flash = ANTIGRAVITY_MODELS.find((model) => model.id === "gemini-3.8-flash")!;
+const flash = ANTIGRAVITY_MODELS.find((model) => model.id === "gemini-3.5-flash-lite")!;
 const selected = { ...flash, id: "gemini-4-argon" };
 assert.equal(repriceModel(selected, builtinOnly).cost?.input, 4);
-assert.equal(selected.cost?.input, 0.75, "selected model is not mutated");
+assert.equal(selected.cost?.input, 0.3, "selected model is not mutated");
 const unknown = { ...flash, id: "mystery-model" };
 assert.equal(repriceModel(unknown, staticCost), unknown);
 const image = ANTIGRAVITY_IMAGE_MODELS[0]!;
@@ -181,7 +181,7 @@ function extensionSession(input: number) {
 				signal: new AbortController().signal,
 				publish: async () => true,
 			});
-			return models.find((model) => model.id === "gemini-3.8-flash")?.cost?.input;
+			return models.find((model) => model.id === "gemini-3.5-flash-lite")?.cost?.input;
 		},
 	};
 }

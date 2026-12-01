@@ -42,7 +42,7 @@ const encode = (parts: unknown[]) =>
     `data: ${JSON.stringify({ response: { candidates: [{ content: { parts }, finishReason: "STOP" }] } })}\n\n`,
   );
 const model = {
-  id: "claude-opus-4-6",
+  id: "gemini-4-hydrogen",
   name: "Opus",
   provider: "antigravity",
   api: "antigravity-api",

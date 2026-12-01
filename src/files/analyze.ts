@@ -9,7 +9,7 @@ import { FileValidationError, type FileValidationCode } from "./errors.js";
 import { getFileFormat } from "./formats.js";
 import { AttachmentReader, MAX_CONTEXT_BYTES, type LoadedFile } from "./reader.js";
 
-export const DEFAULT_ANALYSIS_MODEL = "gemini-3.8-flash-tiered";
+export const DEFAULT_ANALYSIS_MODEL = "gemini-4-hydrogen-low";
 export const ANALYSIS_TIMEOUT_MS = 180_000;
 export const MAX_ANALYSIS_CHARS = 64_000;
 export const MAX_INSTRUCTION_CHARS = 32_000;

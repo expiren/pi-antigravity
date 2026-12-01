@@ -12,10 +12,12 @@ import {
   costForModelId,
   getAntigravityRequestModelId,
   getCurrentAntigravityCatalog,
+  getMaxOutputTokens,
   getModelEnum,
   hydrateAntigravityCatalog,
   isDisabledModel,
   isExcludedModel,
+  RETIRED_MODEL_IDS,
   refreshAntigravityModels,
   registerModelEnum,
   listProviderModels,
@@ -64,7 +66,7 @@ assert(
   gemini39?.inputLimits?.images?.resize?.maxWidth === 2000,
   "synthesized model inherits inputLimits from template",
 );
-const fallbackGemini = fallback.models.find((model) => model.id === "gemini-3.8-flash");
+const fallbackGemini = fallback.models.find((model) => model.id === "gemini-3.5-flash-lite");
 assert(
   fallbackGemini?.inputLimits?.images?.resize?.maxBytes === 4718592,
   "static catalog provides image input limits",
@@ -236,12 +238,15 @@ try {
     "Argon uses its resolved pricing instead of the first Flash template",
   );
   const price = (id: string) => ANTIGRAVITY_MODELS.find((model) => model.id === id)?.cost;
-  assert(price("gemini-3.8-flash")?.input === 0.75, "Gemini 3.8 Flash price");
-  // gemini-3.5-flash removed from ANTIGRAVITY_MODELS (retired); verify via costForModelId
+  assert(price("gemini-3.5-flash-lite")?.input === 0.3, "Gemini 3.5 Flash Lite price");
+  // Retired models removed from ANTIGRAVITY_MODELS; verify via costForModelId
   assert(price("gemini-3.5-flash") === undefined, "Retired gemini-3.5-flash not in static seeds");
-  assert(price("claude-opus-4-6")?.input === 5, "Claude Opus 4.6 price");
-  assert(price("claude-sonnet-4-6")?.output === 15, "Claude Sonnet 4.6 price");
-  assert(price("gemini-4-hydrogen")?.input === 1.5, "Gemini 4 Hydrogen price input");
+  assert(price("gemini-3.8-flash") === undefined, "Retired gemini-3.8-flash not in static seeds");
+  assert(price("claude-opus-4-6") === undefined, "Retired claude-opus-4-6 not in static seeds");
+  assert(price("claude-sonnet-4-6") === undefined, "Retired claude-sonnet-4-6 not in static seeds");
+  assert(price("gpt-oss-120b") === undefined, "Retired gpt-oss-120b not in static seeds");
+  assert(costForModelId("claude-opus-5-5")?.input === 4, "Claude Opus 5.5 price");
+  assert(costForModelId("claude-sonnet-5-5")?.output === 10, "Claude Sonnet 5.5 price");
   assert(price("gemini-4-hydrogen")?.output === 7.5, "Gemini 4 Hydrogen price output");
   assert(price("gemini-4-hydrogen")?.cacheRead === 0.15, "Gemini 4 Hydrogen price cacheRead");
   for (const level of ["low", "medium", "high"] as const) {
@@ -378,7 +383,7 @@ resetAntigravityCatalogForTests();
 // ── Tier-gated (excluded) model filtering ──
 
 assert(isExcludedModel("gemini-2.5-pro"), "gemini-2.5-pro is excluded on starter pools");
-assert(!isExcludedModel("gemini-3.8-flash"), "active models are not excluded");
+assert(!isExcludedModel("gemini-3.5-flash-lite"), "active models are not excluded");
 assert(!isExcludedModel("gemini-4-hydrogen-sonar"), "preview models are not excluded");
 
 // env override bypasses the exclusion
@@ -418,18 +423,28 @@ assert(
   discoveryOnly.models.some((m) => m.id === "gemini-99.0-flash"),
   "discovered model is in catalog",
 );
-// Static seeds like gemini-3.8-flash should NOT appear because they were not discovered
+// Static seeds like gemini-4-hydrogen / gemini-3.5-flash-lite should NOT appear because they were not discovered
 assert(
-  !discoveryOnly.models.some((m) => m.id === "gemini-3.8-flash"),
-  "undiscovered static seed gemini-3.8-flash not re-injected",
+  !discoveryOnly.models.some((m) => m.id === "gemini-4-hydrogen"),
+  "undiscovered static seed gemini-4-hydrogen not re-injected",
 );
 assert(
-  !discoveryOnly.models.some((m) => m.id === "claude-opus-4-6"),
-  "undiscovered static seed claude-opus-4-6 not re-injected",
+  !discoveryOnly.models.some((m) => m.id === "gemini-3.5-flash-lite"),
+  "undiscovered static seed gemini-3.5-flash-lite not re-injected",
 );
 
 // Retired model IDs are not in ANTIGRAVITY_MODELS or ANTIGRAVITY_ROUTING
-for (const retired of ["gemini-3.1-pro", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash"]) {
+for (const retired of [
+  "gemini-3.1-pro",
+  "gemini-3.5-flash",
+  "gemini-3.6-flash",
+  "gemini-3.7-flash",
+  "gemini-3.8-flash",
+  "claude-opus-4-6",
+  "claude-sonnet-4-6",
+  "gpt-oss-120b",
+]) {
+  assert(RETIRED_MODEL_IDS.has(retired), `${retired} present in RETIRED_MODEL_IDS`);
   assert(
     !ANTIGRAVITY_MODELS.some((m) => m.id === retired),
     `${retired} not in ANTIGRAVITY_MODELS`,
@@ -439,6 +454,132 @@ for (const retired of ["gemini-3.1-pro", "gemini-3.5-flash", "gemini-3.6-flash",
     `${retired} not in ANTIGRAVITY_ROUTING`,
   );
 }
+
+// ── Dec 1, 2026 retired 404 models & Claude 5.5 discovery ──
+const dec1Catalog = buildAntigravityCatalog(
+  {
+    "claude-opus-4-6-thinking": info("Claude Opus 4.6 (Thinking)"),
+    "claude-sonnet-4-6": info("Claude Sonnet 4.6 (Thinking)"),
+    "gemini-3.8-flash-low": info("Gemini 3.8 Flash (Low)"),
+    "gemini-3.8-flash-medium": info("Gemini 3.8 Flash (Medium)"),
+    "gemini-3.8-flash-high": info("Gemini 3.8 Flash (High)"),
+    "gpt-oss-120b-medium": info("GPT-OSS 120B (Medium)"),
+    "gemini-4-hydrogen-low": info("Gemini 4 Hydrogen (Low)"),
+    "gemini-3.5-flash-lite": info("Gemini 3.5 Flash Lite", { supportsThinking: true }),
+    "claude-opus-5-5-disabled": info("Claude Opus 5.5", { disabled: true, maxOutputTokens: 128000 }),
+    "claude-sonnet-5-5-disabled": info("Claude Sonnet 5.5", { maxOutputTokens: 128000 }),
+  },
+  fallback,
+);
+for (const deadId of ["claude-opus-4-6", "claude-sonnet-4-6", "gemini-3.8-flash", "gpt-oss-120b"]) {
+  assert(
+    !dec1Catalog.models.some((m) => m.id === deadId),
+    `live buildAntigravityCatalog excludes retired ${deadId}`,
+  );
+  assert(!dec1Catalog.routing[deadId], `live routing excludes retired ${deadId}`);
+}
+assert(
+  !dec1Catalog.models.some((m) => m.id.startsWith("claude-opus-5-5") || m.id.startsWith("claude-sonnet-5-5")),
+  "filters -disabled Claude 5.5 variants",
+);
+assert(dec1Catalog.models.some((m) => m.id === "gemini-4-hydrogen"), "keeps live gemini-4-hydrogen");
+const flashLite = dec1Catalog.models.find((m) => m.id === "gemini-3.5-flash-lite");
+assert(flashLite?.reasoning === true, "keeps live gemini-3.5-flash-lite with thinking support");
+assert(
+  flashLite?.type !== "image" &&
+    flashLite?.type !== "classifier" &&
+    flashLite?.thinkingLevelMap?.high === "high",
+  "gemini-3.5-flash-lite exposes high thinking level",
+);
+
+// Stale cached catalog with Dec 1 retired models is cleaned during hydration
+const staleDec1Catalog: AntigravityCatalog = {
+  models: [
+    ...fallback.models,
+    {
+      id: "claude-opus-4-6",
+      name: "Claude Opus 4.6 (Antigravity)",
+      reasoning: true,
+      input: ["text", "image"],
+      cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+      contextWindow: 250000,
+      maxTokens: 64000,
+    },
+    {
+      id: "claude-sonnet-4-6",
+      name: "Claude Sonnet 4.6 (Antigravity)",
+      reasoning: true,
+      input: ["text", "image"],
+      cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+      contextWindow: 200000,
+      maxTokens: 64000,
+    },
+    {
+      id: "gemini-3.8-flash",
+      name: "Gemini 3.8 Flash (Antigravity)",
+      reasoning: true,
+      input: ["text", "image"],
+      cost: { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
+      contextWindow: 1048576,
+      maxTokens: 65536,
+    },
+    {
+      id: "gpt-oss-120b",
+      name: "GPT-OSS 120B (Antigravity)",
+      reasoning: true,
+      input: ["text"],
+      cost: { input: 0.6, output: 2.4, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 131072,
+      maxTokens: 32768,
+    },
+  ],
+  routing: {
+    ...fallback.routing,
+    "claude-opus-4-6": { defaultRequestId: "claude-opus-4-6-thinking" },
+    "claude-sonnet-4-6": { defaultRequestId: "claude-sonnet-4-6" },
+    "gemini-3.8-flash": { defaultRequestId: "gemini-3.8-flash-low" },
+    "gpt-oss-120b": { defaultRequestId: "gpt-oss-120b-medium" },
+  },
+};
+hydrateAntigravityCatalog({
+  [ANTIGRAVITY_PERSIST_KEY]: {
+    catalog: staleDec1Catalog,
+    checkedAt: Date.now(),
+    modelEnums: {},
+  },
+});
+const hydratedDec1 = getCurrentAntigravityCatalog();
+for (const deadId of ["claude-opus-4-6", "claude-sonnet-4-6", "gemini-3.8-flash", "gpt-oss-120b"]) {
+  assert(
+    !hydratedDec1.models.some((m) => m.id === deadId),
+    `hydration strips retired ${deadId} from stale cache`,
+  );
+  assert(!hydratedDec1.routing[deadId], `hydration strips routing for ${deadId}`);
+}
+resetAntigravityCatalogForTests();
+
+// Unlocked Claude 5.5 models without -disabled expose maxTokens: 128000
+const claude55Catalog = buildAntigravityCatalog(
+  {
+    "claude-opus-5-5": info("Claude Opus 5.5 (Thinking)", {
+      model: "MODEL_PLACEHOLDER_M538",
+      maxOutputTokens: 128000,
+    }),
+    "claude-sonnet-5-5": info("Claude Sonnet 5.5 (Thinking)", {
+      model: "MODEL_PLACEHOLDER_M539",
+      maxOutputTokens: 128000,
+    }),
+  },
+  fallback,
+);
+const opus55 = claude55Catalog.models.find((m) => m.id === "claude-opus-5-5");
+const sonnet55 = claude55Catalog.models.find((m) => m.id === "claude-sonnet-5-5");
+assert(opus55?.maxTokens === 128000, "unlocked claude-opus-5-5 exposes maxTokens: 128000");
+assert(sonnet55?.maxTokens === 128000, "unlocked claude-sonnet-5-5 exposes maxTokens: 128000");
+assert(getModelEnum("claude-opus-5-5") === "MODEL_PLACEHOLDER_M538", "static enum for claude-opus-5-5");
+assert(getModelEnum("claude-sonnet-5-5") === "MODEL_PLACEHOLDER_M539", "static enum for claude-sonnet-5-5");
+assert(getMaxOutputTokens("claude-opus-5-5", "claude-opus-5-5") === 128000, "max output tokens for claude-opus-5-5");
+assert(getMaxOutputTokens("claude-sonnet-5-5", "claude-sonnet-5-5") === 128000, "max output tokens for claude-sonnet-5-5");
 
 // ── Gemini 4 Hydrogen: tiered-variant key-order invariant ──
 

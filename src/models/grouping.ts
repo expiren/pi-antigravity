@@ -2,6 +2,7 @@ import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { ThinkingEffort } from "../types/enums.js";
 import type { AntigravityRouting, ModelInfoRaw } from "../types/types.js";
 import { costForModelId } from "./pricing.js";
+import { getMaxOutputTokens } from "./models.js";
 
 export type AntigravityCatalog = {
   models: ProviderModelConfig[];
@@ -20,6 +21,7 @@ type RuntimeGroup = {
   /** Catalog capability: true/false when advertised, undefined when omitted. */
   supportsThinking?: boolean;
   supportsImages?: boolean;
+  maxOutputTokens?: number;
 };
 
 const THINKING_SUFFIXES: Array<{ suffix: string; level: ThinkingLevel }> = [
@@ -80,6 +82,18 @@ export function isDisabledModel(id: string, info?: ModelInfoRaw): boolean {
   if (/-disabled$/i.test(id)) return true;
   return false;
 }
+
+/** Retired public IDs that return 404 and must not appear in discovery or stale caches. */
+export const RETIRED_MODEL_IDS = new Set([
+  "gemini-3.1-pro",
+  "gemini-3.5-flash",
+  "gemini-3.6-flash",
+  "gemini-3.7-flash",
+  "claude-opus-4-6",
+  "claude-sonnet-4-6",
+  "gemini-3.8-flash",
+  "gpt-oss-120b",
+]);
 
 /** IDs advertised in fetchAvailableModels but unusable on starter-tier account pools. */
 const TIER_GATED_MODEL_IDS = new Set(["gemini-2.5-pro"]);
@@ -154,11 +168,17 @@ export function buildAntigravityCatalog(
   const routing: Record<string, AntigravityRouting> = {};
 
   for (const group of groups.values()) {
+    if (RETIRED_MODEL_IDS.has(group.publicId)) continue;
     if (isExcludedModel(group.publicId)) continue;
     const fallbackModel = fallback.models.find((model) => model.id === group.publicId);
     const fallbackRouting = fallback.routing[group.publicId];
     if (fallbackModel && fallbackRouting) {
-      models.push(fallbackModel);
+      const chatFallback = asChatModel(fallbackModel);
+      models.push(
+        chatFallback && group.maxOutputTokens !== undefined
+          ? { ...chatFallback, maxTokens: group.maxOutputTokens }
+          : fallbackModel,
+      );
       routing[group.publicId] = fallbackRouting;
       continue;
     }
@@ -197,6 +217,13 @@ function absorbMetadata(
   if (info?.supportsImages === true) group.supportsImages = true;
   if (info?.supportsImages === false && group.supportsImages === undefined) {
     group.supportsImages = false;
+  }
+  if (
+    typeof info?.maxOutputTokens === "number" &&
+    Number.isFinite(info.maxOutputTokens) &&
+    info.maxOutputTokens > 0
+  ) {
+    group.maxOutputTokens = Math.max(group.maxOutputTokens ?? 0, info.maxOutputTokens);
   }
 }
 
@@ -276,8 +303,13 @@ function synthesizeModel(
       input: supportsImages ? ["text", "image"] : ["text"],
       ...(supportsImages && template?.inputLimits ? { inputLimits: template.inputLimits } : {}),
       cost: costForModelId(group.publicId) ?? template?.cost ?? ZERO_COST,
-      contextWindow: asChatModel(template)?.contextWindow ?? 128000,
-      maxTokens: asChatModel(template)?.maxTokens ?? 8192,
+      contextWindow:
+        asChatModel(template)?.contextWindow ??
+        (group.publicId.startsWith("claude-") ? 200000 : 128000),
+      maxTokens:
+        group.maxOutputTokens ??
+        asChatModel(template)?.maxTokens ??
+        getMaxOutputTokens(group.publicId),
     },
     routing,
   };
