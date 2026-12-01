@@ -66,6 +66,17 @@ assert.deepEqual(ineligibleClass, {
 	responseStatus: 403,
 });
 
+const rawMultilineJson =
+	'{"error":{"code":403,"message":"Your account is not eligible for Gemini Code\\n\\t\\tAssist at this time. If you believe this is an error,\\n\\t\\tplease email gemini-code-assist-user-feedback@google.com.","status":"PERMISSION_DENIED"}}';
+assert.equal(isIneligibleAccountFailure(403, rawMultilineJson), true);
+assert.equal(
+	classifyHealthFailure({ status: 403, body: rawMultilineJson, now }).reason,
+	"account_ineligible",
+);
+const truncatedJson =
+	'{"error":{"code":403,"message":"Your account is not eligible for Gemini Code\\n\\t\\tAssist at this';
+assert.equal(isIneligibleAccountFailure(403, truncatedJson), true);
+
 const generic403Class = classifyHealthFailure({
 	status: 403,
 	body: "Permission denied",

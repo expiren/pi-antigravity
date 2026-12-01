@@ -140,9 +140,11 @@ export function isIneligibleAccountFailure(status: number | undefined, body?: st
   if (status !== 403 || !body) return false;
   const bounded = body.slice(0, 256 * 1024);
   const message = extractFailureMessage(bounded);
+  const normalizedMessage = message.replace(/\s+/g, " ");
+  const normalizedBody = bounded.replace(/(?:\\[ntr]|\s)+/g, " ");
   return (
-    /not eligible for Gemini Code Assist/i.test(message) ||
-    /not eligible for Gemini Code Assist/i.test(bounded) ||
+    /not\s+eligible\s+for\s+Gemini\s+Code\s+Assist/i.test(normalizedMessage) ||
+    /not\s+eligible\s+for\s+Gemini\s+Code\s+Assist/i.test(normalizedBody) ||
     /FREE_TIER_USER_NOT_ELIGIBLE/.test(bounded)
   );
 }
