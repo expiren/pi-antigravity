@@ -13,6 +13,7 @@ export const HEALTH_REASONS = [
   "rate_limited",
   "authentication_required",
   "authorization_denied",
+  "account_ineligible",
   "request_timeout",
   "endpoint_unavailable",
   "provider_unavailable",

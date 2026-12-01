@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { getAccountApiKey, loadAccountStore, syncCurrentAuth } from "../auth/accounts.js";
+import { quarantineAccount, sanitizeQuarantineError } from "../auth/quarantine.js";
 import { OAuthRefreshError } from "../auth/oauth.js";
 import { setHealthSelection, type HealthSelection } from "../diagnostics/diagnostics.js";
 import { classifyHealthFailure } from "../health/classification.js";
@@ -189,6 +190,18 @@ export class PersistentCredentialSource implements CredentialSource {
       };
       delete state.reservations[this.reservationId];
     });
+    if (failure.reason === "account_ineligible") {
+      try {
+        quarantineAccount(this.accountId, {
+          projectId: observation.projectId,
+          errorMessage: sanitizeQuarantineError(observation.body),
+          source: "runtime",
+        });
+      } catch {
+        // Never crash the turn or lose account data on quarantine disk errors.
+      }
+      return true;
+    }
     return failure.status !== "auth_error";
   }
 

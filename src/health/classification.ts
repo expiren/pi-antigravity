@@ -123,6 +123,30 @@ function messageReset(text: string, now: number): number | undefined {
   const match = /\b(?:resets?\s+at|reset\s+time\s*[:=])\s*([^\n]+)$/i.exec(text);
   return match ? absoluteHint(match[1].trim(), now) : undefined;
 }
+function extractFailureMessage(body?: string): string {
+  if (!body) return "";
+  const bounded = body.slice(0, 256 * 1024);
+  try {
+    const parsed = object(JSON.parse(bounded));
+    const root = object(parsed?.error) || parsed;
+    if (typeof root?.message === "string" && root.message) return root.message;
+  } catch {
+    // Plain provider messages are valid inputs.
+  }
+  return bounded;
+}
+
+export function isIneligibleAccountFailure(status: number | undefined, body?: string): boolean {
+  if (status !== 403 || !body) return false;
+  const bounded = body.slice(0, 256 * 1024);
+  const message = extractFailureMessage(bounded);
+  return (
+    /not eligible for Gemini Code Assist/i.test(message) ||
+    /not eligible for Gemini Code Assist/i.test(bounded) ||
+    /FREE_TIER_USER_NOT_ELIGIBLE/.test(bounded)
+  );
+}
+
 
 export function classifyHealthFailure(input: {
   status?: number;
@@ -203,10 +227,16 @@ export function classifyHealthFailure(input: {
         !/\b(?:per\s*(?:minute|second|min|sec)|rpm|tpm|qps|rate.?limit)\b/i.test(message)));
   let result: HealthFailure;
   if (status === 401 || status === 403) {
+    const ineligible = isIneligibleAccountFailure(status, body);
     result = {
       status: "auth_error",
-      reason: status === 401 ? "authentication_required" : "authorization_denied",
-      cooldownUntil: now + 300_000,
+      reason:
+        status === 401
+          ? "authentication_required"
+          : ineligible
+            ? "account_ineligible"
+            : "authorization_denied",
+      cooldownUntil: now + (ineligible ? 24 * 60 * 60_000 : 300_000),
       projectWide: false,
       global: false,
     };

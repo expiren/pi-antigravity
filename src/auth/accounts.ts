@@ -43,7 +43,7 @@ function agentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR || getAgentDir();
 }
 
-function authPath(): string {
+export function authPath(): string {
 	return join(agentDir(), AUTH_FILE);
 }
 
@@ -182,7 +182,7 @@ function readAuthFile(): Record<string, unknown> {
 	return parsed;
 }
 
-function writeActiveCredential(account: StoredAccount | undefined): void {
+export function writeActiveCredential(account: StoredAccount | undefined): void {
 	const auth = readAuthFile();
 	if (account) {
 		auth.antigravity = {

@@ -44,6 +44,7 @@ import {
 	StopReason,
 	ToolChoice,
 } from "../types/enums.js";
+import { isIneligibleAccountFailure } from "../health/classification.js";
 import {
 	getCurrentAntigravityRouting,
 	getMaxOutputTokens,
@@ -1288,6 +1289,9 @@ export function friendlyAntigravityError(status: number | undefined, text: strin
 		return "Antigravity authentication failed. Next: run /login antigravity, then retry.";
 	}
 	if (status === 403) {
+		if (isIneligibleAccountFailure(status, text)) {
+			return "Account is not eligible for Gemini Code Assist and was quarantined. Next: switch or add another eligible account.";
+		}
 		if (/permission|forbidden|access/i.test(msg)) {
 			return "Antigravity access was denied for this account or project. Next: try another model, re-login, or use an account with access.";
 		}
@@ -1926,7 +1930,10 @@ export function streamAntigravity(
 							setLastStatus(response.status);
 							if (response.ok) break;
 							lastText = await response.text();
-							if (response.status === 429) {
+							if (
+								response.status === 429 ||
+								(response.status === 403 && isIneligibleAccountFailure(response.status, lastText))
+							) {
 								break;
 							}
 							if (![403, 404, 429, 500, 502, 503, 504].includes(response.status)) break;
@@ -1989,7 +1996,10 @@ export function streamAntigravity(
 							}
 						}
 						const friendly = friendlyAntigravityError(response?.status, lastText);
-						if (response?.status === 429) {
+						if (
+							response?.status === 429 ||
+							(response?.status === 403 && isIneligibleAccountFailure(response.status, lastText))
+						) {
 							throw new RecoverableStreamError(friendly);
 						}
 						throw new Error(

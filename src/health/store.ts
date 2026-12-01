@@ -64,7 +64,7 @@ function scope(value: Record<string, unknown>): void {
 const STATUS_REASONS: Record<string, readonly string[]> = {
   hard_quota: ["quota_exhausted"],
   transient_429: ["rate_limited"],
-  auth_error: ["authentication_required", "authorization_denied"],
+  auth_error: ["authentication_required", "authorization_denied", "account_ineligible"],
   temporary_unavailable: ["request_timeout", "endpoint_unavailable", "provider_unavailable"],
   unknown: ["unknown"],
 };

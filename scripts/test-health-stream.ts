@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { loadAccountStore } from "../src/auth/accounts.js";
+import { loadQuarantineStore } from "../src/auth/index.js";
 import { getLastDiagnostics } from "../src/diagnostics/diagnostics.js";
 import {
   fixture,
@@ -199,4 +203,39 @@ await fixture(async (f) => {
   assert.equal(result.attempted.length, 1);
 });
 console.log("PASS evidenced global 429 stops endpoint drift and account rotation");
-console.log("Health stream: 8/8 deterministic integration scenarios passed.");
+await fixture(async (f) => {
+  const result = await request(f, (_token, attempt) =>
+    attempt === 1
+      ? new Response(
+          JSON.stringify({
+            error: {
+              code: 403,
+              message: "Your account is not eligible for Gemini Code Assist at this time.",
+            },
+          }),
+          { status: 403 },
+        )
+      : success(),
+  );
+  assert.deepEqual(result.attempted, ["fake-access-0", "fake-access-1"]);
+  assert.equal(result.events.at(-1)?.type, "done");
+  const qStore = loadQuarantineStore();
+  assert.equal(qStore.accounts["linked-0"]?.reason, "not_eligible_code_assist");
+  assert.equal(qStore.accounts["linked-0"]?.source, "runtime");
+  const remaining = loadAccountStore();
+  assert.equal(remaining.accounts["linked-0"], undefined);
+  assert.ok(remaining.accounts["linked-1"]);
+});
+console.log("PASS 403 not eligible quarantines account and rotates to next healthy account");
+
+await fixture(async (f) => {
+  const result = await request(f, () => new Response("Permission denied", { status: 403 }));
+  assert.equal(result.attempted.length, 1);
+  assert.equal(result.events.at(-1)?.type, "error");
+  assert.equal(existsSync(join(f.root, "antigravity-quarantine.json")), false);
+  const records = Object.values(f.store.snapshot().records);
+  assert.equal(records.some((r) => r.reason === "authorization_denied"), true);
+  assert.equal(records.some((r) => r.reason === "account_ineligible"), false);
+});
+console.log("PASS generic 403 fails terminally without rotation or quarantine");
+console.log("Health stream: 10/10 deterministic integration scenarios passed.");

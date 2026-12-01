@@ -23,3 +23,12 @@ export {
   updateRememberedAccount,
 } from "./accounts.js";
 export type { AccountAccess, AccountSummary, StoredAccount } from "./accounts.js";
+export {
+  listQuarantinedAccounts,
+  loadQuarantineStore,
+  quarantineAccount,
+  quarantineFilePath,
+  restoreQuarantinedAccount,
+  sanitizeQuarantineError,
+} from "./quarantine.js";
+export type { QuarantinedAccountEntry, QuarantineFile } from "./quarantine.js";
