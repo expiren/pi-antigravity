@@ -136,8 +136,8 @@ export function registerFileAttachments(pi: ExtensionAPI): void {
 
   // Replay ONLY the current branch. Resume/fork/tree/compaction must never
   // resurrect a mount from a sibling branch.
-  function current(ctx: ExtensionContext) {
-    const branch = ctx.sessionManager.getBranch();
+  async function current(ctx: ExtensionContext) {
+    const branch = await Promise.resolve(ctx.sessionManager.getBranch());
     let mountIndex = -1;
     let attachment: FileReference | null = null;
     for (let i = 0; i < branch.length; i++) {
@@ -167,7 +167,9 @@ export function registerFileAttachments(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       completionCwd = ctx.cwd;
       const text = args.trim();
-      const { attachment } = current(ctx);
+      const sessionId = ctx.sessionManager.getSessionId();
+      const leafId = ctx.sessionManager.getLeafId();
+      const { attachment } = await current(ctx);
       if (!text || text.toLowerCase() === "status") {
         ctx.ui.notify(
           attachment
@@ -194,8 +196,6 @@ export function registerFileAttachments(pi: ExtensionAPI): void {
       try {
         const { path, prompt } = parseArgs(text);
         const absPath = absolutePath(ctx.cwd, path);
-        const sessionId = ctx.sessionManager.getSessionId();
-        const leafId = ctx.sessionManager.getLeafId();
         const loaded = await reader.load(absPath);
         if (
           !ctx.isIdle() ||
@@ -240,7 +240,7 @@ export function registerFileAttachments(pi: ExtensionAPI): void {
 
   // No input hook: Pi owns the ! / !! shell shortcuts.
   pi.on("context", async (event, ctx) => {
-    const { branch, mountIndex, attachment } = current(ctx);
+    const { branch, mountIndex, attachment } = await current(ctx);
     if (!attachment || !event.messages.length) return;
     if (!supportsFiles(ctx)) {
       warn(

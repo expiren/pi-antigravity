@@ -42,7 +42,7 @@ type Hook = (
   ctx: ExtensionContext,
 ) => Promise<ContextEventResult | void> | ContextEventResult | void;
 
-function harness() {
+function harness(mode: "sync" | "async" = "sync") {
   const commands = new Map<string, Command>();
   const hooks = new Map<string, Hook>();
   const notices: Array<{ message: string; level?: string }> = [];
@@ -67,7 +67,19 @@ function harness() {
     isIdle: () => idle,
     ui: { notify: (message: string, level?: string) => notices.push({ message, level }) },
     sessionManager: {
-      getBranch: () => branch,
+      getBranch: () => {
+        if (mode === "sync") return branch;
+        const promise = Promise.resolve(branch);
+        return new Proxy(promise, {
+          get(target, prop) {
+            if (prop === "length" || prop === Symbol.iterator) {
+              throw new Error(`Sync access to ${String(prop)} on async getBranch() Promise`);
+            }
+            const value = Reflect.get(target, prop, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        }) as unknown as SessionEntry[];
+      },
       getSessionId: () => sessionId,
       getLeafId: () => branch.at(-1)?.id ?? null,
     },
@@ -476,6 +488,19 @@ try {
       expect(JSON.stringify(result[0])).toContain("local inline context byte budget exceeded");
       expect(result[1]).toBe(huge);
       expect(typeof source.content).toBe("string");
+    }
+  });
+
+  await check("async OmO Proxy Promise and sync Pi array getBranch() both work for /file status and context hook", async () => {
+    for (const mode of ["async", "sync"] as const) {
+      const h = harness(mode);
+      await h.mount("report.PDF");
+      await h.mount("status");
+      expect(h.notices.at(-1)?.message).toContain("Mounted: report.PDF");
+      expect(h.notices.at(-1)?.message).toContain("Status: active");
+      const hydrated = await h.hydrate([h.user()]);
+      expect(images(hydrated)).toHaveLength(1);
+      expect(attachmentGuidance(hydrated)).toHaveLength(1);
     }
   });
 
