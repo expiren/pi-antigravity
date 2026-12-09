@@ -1051,7 +1051,7 @@ function mapToolChoiceMode(
 	return GeminiToolCallingMode.Auto;
 }
 
-/** Neutralize Pi harness fingerprints that trigger false 429 on consumer endpoints. */
+/** Neutralize Pi/Pi-Bolt/OpenCode harness fingerprints that trigger false 429 on consumer endpoints. */
 export function sanitizeSystemPrompt(text: string): string {
 	return text
 		.replace(
@@ -1067,21 +1067,39 @@ export function sanitizeSystemPrompt(text: string): string {
 			"inside your development environment",
 		)
 		.replace(
-			/running inside pi(?:-bolt)?,\s*a coding agent harness/gi,
+			/running inside (?:pi(?:-bolt)?|opencode),\s*a coding agent harness/gi,
 			"running inside your development environment",
 		)
 		.replace(
-			/inside pi(?:-bolt)?,\s*a coding agent harness/gi,
+			/inside (?:pi(?:-bolt)?|opencode),\s*a coding agent harness/gi,
 			"inside your development environment",
 		)
 		.replace(
-			/(coding assistant )running inside pi(?:-bolt)?(?=[.,!?;:\s]|$)(?!\.\w)/gi,
+			/(coding assistant )running inside (?:pi(?:-bolt)?|opencode)(?=[.,!?;:\s]|$)(?!\.\w)/gi,
 			"$1running inside your development environment",
 		)
 		.replace(
-			/(coding agent )inside pi(?:-bolt)?(?=[.,!?;:\s]|$)(?!\.\w)/gi,
+			/(coding agent )inside (?:pi(?:-bolt)?|opencode)(?=[.,!?;:\s]|$)(?!\.\w)/gi,
 			"$1inside your development environment",
 		)
+		.replace(
+			/running inside (?:pi-bolt|opencode)(?=[.,!?;:\s]|$)(?!\.\w)/gi,
+			"running inside your development environment",
+		)
+		.replace(
+			/inside (?:pi-bolt|opencode)(?=[.,!?;:\s]|$)(?!\.\w)/gi,
+			"inside your development environment",
+		)
+		.replace(
+			/\bYou are (?:pi-bolt|opencode)(?:,\s*(?:a build of pi\s*\(a coding agent harness\)\s*compiled ahead of time|a coding agent harness))?(?=[.,!?;:\s]|$)(?!\.\w)/gi,
+			"You are a coding agent",
+		)
+		.replace(
+			/\b(?:pi(?:-bolt)?|opencode),\s*(?:a build of pi\s*\(a coding agent harness\)\s*compiled ahead of time|a coding agent harness)/gi,
+			"your development environment",
+		)
+		.replace(/\btools\.opencode\b/gi, "tools.agent")
+		.replace(/(?<![/\\-])\bpi-bolt\b(?![/\-\w])(?!\.\w)/gi, "your development environment")
 		.replace(
 			/You are Antigravity,[^.]*\.\s*You are pair programming with a user to solve coding tasks\.\s*Be concise, practical, and tool-aware\./gi,
 			NEUTRAL_OPENER,

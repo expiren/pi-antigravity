@@ -287,6 +287,10 @@ assert(
   !("Accept" in antigravityHeaders("test-token")),
   "discovery must not inject an Accept header",
 );
+assert(
+  antigravityHeaders("test-token")["Accept-Encoding"] === "gzip",
+  "discovery headers must advertise gzip Accept-Encoding",
+);
 
 // ── Disabled model filtering ──
 

@@ -61,12 +61,29 @@ export function endpointCandidates(): string[] {
 }
 
 // Catalog rollouts are gated by the CLI version (1.2.4 omits Gemini 4 Argon).
-const DEFAULT_USER_AGENT =
-  "antigravity/cli/1.4.2 (aidev_client; os_type=linux; arch=amd64; cl=982146307; auth_method=consumer)";
+const CLI_VERSION = "1.5.23";
+const CLI_CHANGELIST = "1035033525";
+
+const OS_TYPE_MAP = new Map<string, string>([
+  ["win32", "windows"],
+  ["darwin", "darwin"],
+  ["linux", "linux"],
+]);
+
+const ARCH_MAP = new Map<string, string>([
+  ["x64", "amd64"],
+  ["ia32", "386"],
+  ["arm64", "arm64"],
+]);
 
 /** Default User-Agent matching pure Antigravity CLI wire fingerprint. */
-export function defaultUserAgent(): string {
-  return DEFAULT_USER_AGENT;
+export function defaultUserAgent(
+  platform: string = process.platform,
+  arch: string = process.arch,
+): string {
+  const osType = OS_TYPE_MAP.get(platform) ?? platform;
+  const normalizedArch = ARCH_MAP.get(arch) ?? arch;
+  return `antigravity/cli/${CLI_VERSION} (aidev_client; os_type=${osType}; arch=${normalizedArch}; cl=${CLI_CHANGELIST}; auth_method=consumer)`;
 }
 
 /** HTTP headers for Antigravity API requests matching CLI wire traffic. */
@@ -75,6 +92,7 @@ export function antigravityHeaders(token: string): Record<string, string> {
     Authorization: `Bearer ${token}`,
     "Content-Type": "application/json",
     "User-Agent": antigravityEnv("USER_AGENT") || defaultUserAgent(),
+    "Accept-Encoding": "gzip",
   };
 }
 

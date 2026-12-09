@@ -1426,11 +1426,43 @@ const flashLiteCost = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-3.5-flash-
 assert.equal(flashLiteCost?.input, 0.3);
 assert.equal(flashLiteCost?.output, 2.5);
 
-// Wire fingerprint: User-Agent format (pure agy CLI)
-assert.equal(
-  defaultUserAgent(),
-  "antigravity/cli/1.4.2 (aidev_client; os_type=linux; arch=amd64; cl=982146307; auth_method=consumer)",
-);
+// Wire fingerprint: User-Agent format (pure agy CLI) & platform/arch normalization
+{
+  const expectedOs =
+    process.platform === "win32"
+      ? "windows"
+      : process.platform === "darwin"
+        ? "darwin"
+        : process.platform === "linux"
+          ? "linux"
+          : process.platform;
+  const expectedArch =
+    process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch;
+  assert.equal(
+    defaultUserAgent(),
+    `antigravity/cli/1.5.23 (aidev_client; os_type=${expectedOs}; arch=${expectedArch}; cl=1035033525; auth_method=consumer)`,
+  );
+  assert.equal(
+    defaultUserAgent("win32", "x64"),
+    "antigravity/cli/1.5.23 (aidev_client; os_type=windows; arch=amd64; cl=1035033525; auth_method=consumer)",
+  );
+  assert.equal(
+    defaultUserAgent("darwin", "arm64"),
+    "antigravity/cli/1.5.23 (aidev_client; os_type=darwin; arch=arm64; cl=1035033525; auth_method=consumer)",
+  );
+  assert.equal(
+    defaultUserAgent("linux", "x64"),
+    "antigravity/cli/1.5.23 (aidev_client; os_type=linux; arch=amd64; cl=1035033525; auth_method=consumer)",
+  );
+  assert.equal(
+    defaultUserAgent("linux", "ia32"),
+    "antigravity/cli/1.5.23 (aidev_client; os_type=linux; arch=386; cl=1035033525; auth_method=consumer)",
+  );
+  assert.equal(
+    defaultUserAgent("freebsd", "riscv64"),
+    "antigravity/cli/1.5.23 (aidev_client; os_type=freebsd; arch=riscv64; cl=1035033525; auth_method=consumer)",
+  );
+}
 
 // Wire fingerprint: Headers hygiene & environment isolation
 const savedUserAgent = process.env.ANTIGRAVITY_USER_AGENT;
@@ -1443,6 +1475,7 @@ try {
   assert.equal(defaultHeaders.Authorization, "Bearer test-token-xyz");
   assert.equal(defaultHeaders["Content-Type"], "application/json");
   assert.equal(defaultHeaders["User-Agent"], defaultUserAgent());
+  assert.equal(defaultHeaders["Accept-Encoding"], "gzip");
   assert.equal(defaultHeaders["X-Goog-Api-Client"], undefined);
   assert.equal(defaultHeaders["Client-Metadata"], undefined);
   assert.equal(defaultHeaders["Accept"], undefined);
@@ -1451,6 +1484,7 @@ try {
   process.env.ANTIGRAVITY_USER_AGENT = "custom-agent/1.0";
   const overriddenHeaders = antigravityHeaders("test-token-xyz");
   assert.equal(overriddenHeaders["User-Agent"], "custom-agent/1.0");
+  assert.equal(overriddenHeaders["Accept-Encoding"], "gzip");
 } finally {
   if (savedUserAgent !== undefined) process.env.ANTIGRAVITY_USER_AGENT = savedUserAgent;
   else delete process.env.ANTIGRAVITY_USER_AGENT;
@@ -2097,16 +2131,71 @@ console.log("PASS orphaned tool_use: errored assistant with toolResults converte
 
 // ─── systemInstruction folding & sanitization ────────────────────────────────
 
-// sanitizeSystemPrompt: Pi harness fingerprints neutralised
+// sanitizeSystemPrompt: Pi / Pi-Bolt / OpenCode harness fingerprints neutralised
 assert.match(
   sanitizeSystemPrompt("You are a coding assistant running inside pi-bolt, a build of pi (a coding agent harness) compiled ahead of time. Help users inspect files, run commands, and modify code."),
   /^You are a coding agent helping the user/,
 );
+{
+  const piBoltMid = sanitizeSystemPrompt(
+    "Keep edits minimal. You are an assistant running inside pi-bolt, a build of pi (a coding agent harness) compiled ahead of time.",
+  );
+  assert.ok(!/pi-bolt|coding agent harness/i.test(piBoltMid), `pi-bolt mid-prompt leaked: ${piBoltMid}`);
+  assert.ok(piBoltMid.includes("Keep edits minimal."), "must preserve surrounding prompt text");
+  assert.ok(piBoltMid.includes("running inside your development environment"));
+
+  const piHarness = sanitizeSystemPrompt(
+    "You are an expert assistant running inside pi, a coding agent harness. Be concise.",
+  );
+  assert.ok(!/coding agent harness/i.test(piHarness), `pi harness leaked: ${piHarness}`);
+  assert.equal(
+    piHarness,
+    "You are an expert assistant running inside your development environment. Be concise.",
+  );
+
+  const opencodeHarness = sanitizeSystemPrompt(
+    "You are an expert assistant running inside opencode, a coding agent harness. Use tools.opencode and tools.read.",
+  );
+  assert.ok(!/opencode|coding agent harness|tools\.opencode/i.test(opencodeHarness), `opencode leaked: ${opencodeHarness}`);
+  assert.ok(opencodeHarness.includes("running inside your development environment"));
+  assert.ok(opencodeHarness.includes("tools.read"), "unrelated tools.* references must remain");
+
+  const piBoltIdentity = sanitizeSystemPrompt(
+    "You are Pi-Bolt, a coding assistant. Workspace: /repo/pi-bolt/README.md and pi-bolt.ts.",
+  );
+  assert.ok(piBoltIdentity.startsWith("You are a coding agent, a coding assistant."));
+  assert.ok(piBoltIdentity.includes("/repo/pi-bolt/README.md"), "file paths must remain intact");
+  assert.ok(piBoltIdentity.includes("pi-bolt.ts"), "filenames must remain intact");
+
+  const bareToolsOpencode = sanitizeSystemPrompt("Check tools.opencode before running tests.");
+  assert.ok(!/opencode/i.test(bareToolsOpencode));
+  assert.ok(bareToolsOpencode.includes("before running tests."));
+}
 // sanitizeSystemPrompt: unrelated text unchanged
 assert.equal(
   sanitizeSystemPrompt("Just a plain system prompt."),
   "Just a plain system prompt.",
 );
+assert.equal(
+  sanitizeSystemPrompt("Compute 2 * pi * r using tools.read on src/main.ts."),
+  "Compute 2 * pi * r using tools.read on src/main.ts.",
+);
+
+// buildRequest: caller-supplied opencode & tools.opencode fingerprints are neutralised before the wire
+{
+  const opencodeReq = buildRequest(
+    flash37Model,
+    {
+      messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+      systemPrompt:
+        "You are running inside opencode, a coding agent harness. Prefer tools.opencode over manual edits.",
+    } as Context,
+    "test-proj", {}, "gemini-3.7-flash-low",
+  );
+  const wire = JSON.stringify(opencodeReq.request);
+  assert.ok(!/opencode|coding agent harness/i.test(wire));
+  assert.ok(wire.includes("running inside your development environment"));
+}
 
 // sanitizeSystemPrompt: legacy Antigravity pair-programming fingerprint neutralised
 {
