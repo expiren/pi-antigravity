@@ -9,11 +9,16 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ImageContent, TextContent, UserMessage } from "@earendil-works/pi-ai";
-import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { getAntigravityRequestModelId, PROVIDER_ID } from "../models/models.js";
 import { antigravityEnv } from "../utils/util.js";
 import { getFileFormat } from "./formats.js";
 import { AttachmentReader, MAX_CONTEXT_BYTES } from "./reader.js";
+
+interface AutocompleteItem {
+  value: string;
+  label: string;
+  description?: string;
+}
 
 const STATE_TYPE = "antigravity:file-v1";
 

@@ -3,7 +3,7 @@ import type {
   ExtensionCommandContext,
   KeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { isKeyRepeat, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import { isKeyRepeat, matchesKey, truncateToWidth } from "./tui-compat.js";
 import { activateAccount, listAccounts, readAccountApiKeys, removeAccount } from "../auth/index.js";
 import { loadAccountStore } from "../auth/accounts.js";
 import { getLastDiagnostics, runWithDiagnostics } from "../diagnostics/index.js";
