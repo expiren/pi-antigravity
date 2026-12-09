@@ -86,10 +86,6 @@ import { isHardQuotaWall } from "../runtime/retry.js";
 
 export { ANTIGRAVITY_API };
 
-const ANTIGRAVITY_SYSTEM_INSTRUCTION =
-	"You are Antigravity, a powerful agentic AI coding assistant designed by Google DeepMind. " +
-	"You are pair programming with a user to solve coding tasks. Be concise, practical, and tool-aware.";
-
 const ANTIGRAVITY_NO_PREAMBLE_INSTRUCTION =
 	'CRITICAL: NEVER output rule checks, formatting guidelines, constraint checklists (e.g. "No emdashes"), or your thinking/personality preambles in the final response. Output only the final response.';
 
@@ -1085,6 +1081,14 @@ export function sanitizeSystemPrompt(text: string): string {
 		.replace(
 			/(coding agent )inside pi(?:-bolt)?(?=[.,!?;:\s]|$)(?!\.\w)/gi,
 			"$1inside your development environment",
+		)
+		.replace(
+			/You are Antigravity,[^.]*\.\s*You are pair programming with a user to solve coding tasks\.\s*Be concise, practical, and tool-aware\./gi,
+			NEUTRAL_OPENER,
+		)
+		.replace(
+			/You are pair programming with a user to solve coding tasks\.\s*Be concise, practical, and tool-aware\./gi,
+			NEUTRAL_OPENER,
 		);
 }
 
@@ -1137,7 +1141,7 @@ export function buildRequest(
 	const systemParts = systemPromptText
 		? [{ text: sanitizeText(systemPromptText) }]
 		: [
-				{ text: sanitizeSystemPrompt(ANTIGRAVITY_SYSTEM_INSTRUCTION) },
+				{ text: NEUTRAL_OPENER },
 				{ text: ANTIGRAVITY_NO_PREAMBLE_INSTRUCTION },
 			];
 	systemParts.push(...injectedSkills.map((skill) => ({ text: sanitizeText(skill) })));
@@ -1410,7 +1414,6 @@ export let _rotationSleep: (ms: number, signal?: AbortSignal) => Promise<void> =
 		if (signal?.aborted) return reject(new Error("Request was aborted"));
 		const onAbort = () => { clearTimeout(timer); reject(new Error("Request was aborted")); };
 		const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
-		if (typeof (timer as { unref?: () => void }).unref === "function") (timer as { unref: () => void }).unref();
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 /** Test hook: replace the rotation sleep implementation. */

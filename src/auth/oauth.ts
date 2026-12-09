@@ -431,7 +431,6 @@ export let _oauthRetrySleep: (ms: number, signal?: AbortSignal) => Promise<void>
     if (signal?.aborted) return reject(new Error("Request was aborted"));
     const onAbort = () => { clearTimeout(timer); reject(new Error("Request was aborted")); };
     const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
-    if (typeof (timer as { unref?: () => void }).unref === "function") (timer as { unref: () => void }).unref();
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 /** Test hook: replace the OAuth retry sleep implementation. */

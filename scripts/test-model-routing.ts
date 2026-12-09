@@ -1307,11 +1307,13 @@ const skillOnlyRequest = buildRequest(
   {},
   "gemini-3.7-flash-low",
 );
-// Builtin system instruction > 126 chars → inlined into user turn
+// Builtin system parts sum > 126 chars → inlined into user turn
 assert.equal(skillOnlyRequest.request.contents.length, 1);
 assert.equal(skillOnlyRequest.request.contents[0]?.role, "user");
 assert.ok(
-  (skillOnlyRequest.request.contents[0]?.parts[0] as { text: string })?.text.includes("Antigravity"),
+  (skillOnlyRequest.request.contents[0]?.parts[0] as { text: string })?.text.includes(
+    "You are a coding agent helping the user with their project.",
+  ),
   "inlined system instruction must contain builtin persona",
 );
 assert.ok(
@@ -1350,9 +1352,11 @@ const skillAndUserRequest = buildRequest(
   {},
   "gemini-3.7-flash-low",
 );
-// Builtin system instruction > 126 chars → inlined; user text preserved after it
+// Builtin system parts sum > 126 chars → inlined; user text preserved after it
 assert.ok(
-  (skillAndUserRequest.request.contents[0]?.parts[0] as { text: string })?.text.includes("Antigravity"),
+  (skillAndUserRequest.request.contents[0]?.parts[0] as { text: string })?.text.includes(
+    "You are a coding agent helping the user with their project.",
+  ),
   "inlined system instruction must contain builtin persona",
 );
 assert.equal(
@@ -1386,10 +1390,10 @@ assert.equal(toolResultOnlyRequest.request.contents[0]?.role, "user");
 assert.ok(
   toolResultOnlyRequest.request.contents[0]?.parts.some((part) => "functionResponse" in part),
 );
-// Builtin system instruction > 126 chars → inlined; continuation text preserved
+// Builtin system parts sum > 126 chars → inlined; continuation text preserved
 assert.ok(
   toolResultOnlyRequest.request.contents[0]?.parts.some(
-    (part) => "text" in part && part.text.includes("Antigravity"),
+    (part) => "text" in part && part.text.includes("You are a coding agent helping the user"),
   ),
 );
 assert.ok(
@@ -1400,11 +1404,18 @@ assert.ok(
 assert.equal(toolResultOnlyRequest.request.systemInstruction, undefined);
 
 const fallbackPersona = buildRequest(flash37Model, dummyContext, "test-proj", {}, "gemini-3.7-flash-low");
-// Builtin system instruction > 126 chars → inlined; no systemInstruction on wire
+// Builtin system parts sum > 126 chars → inlined; no systemInstruction on wire
 assert.equal(fallbackPersona.request.systemInstruction, undefined);
 assert.match(
   (fallbackPersona.request.contents[0]?.parts[0] as { text: string })?.text || "",
-  /You are Antigravity/,
+  /^You are a coding agent helping the user with their project\./,
+);
+// buildRequest with no systemPrompt must never emit the 429-triggering fingerprint
+assert.ok(
+  !/pair programming with a user to solve coding tasks|Be concise, practical, and tool-aware/i.test(
+    JSON.stringify(fallbackPersona.request),
+  ),
+  "fallback system instruction must not contain the blocked fingerprint",
 );
 
 // Retired models no longer in ANTIGRAVITY_MODELS; verify cold-start seed pricing
@@ -2096,6 +2107,40 @@ assert.equal(
   sanitizeSystemPrompt("Just a plain system prompt."),
   "Just a plain system prompt.",
 );
+
+// sanitizeSystemPrompt: legacy Antigravity pair-programming fingerprint neutralised
+{
+  const legacyFull =
+    "You are Antigravity, a powerful agentic AI coding assistant designed by Google DeepMind. " +
+    "You are pair programming with a user to solve coding tasks. Be concise, practical, and tool-aware.";
+  const sanitizedFull = sanitizeSystemPrompt(legacyFull);
+  assert.equal(sanitizedFull, "You are a coding agent helping the user with their project.");
+
+  const legacyShort =
+    "You are pair programming with a user to solve coding tasks. Be concise, practical, and tool-aware.";
+  assert.equal(
+    sanitizeSystemPrompt(legacyShort),
+    "You are a coding agent helping the user with their project.",
+  );
+}
+
+// buildRequest: caller-supplied legacy fingerprint is neutralised before the wire
+{
+  const legacyReq = buildRequest(
+    flash37Model,
+    {
+      messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+      systemPrompt:
+        "You are Antigravity, a powerful agentic AI coding assistant designed by Google DeepMind. " +
+        "You are pair programming with a user to solve coding tasks. Be concise, practical, and tool-aware.",
+    } as Context,
+    "test-proj", {}, "gemini-3.7-flash-low",
+  );
+  const wire = JSON.stringify(legacyReq.request);
+  assert.ok(!wire.includes("pair programming with a user to solve coding tasks"));
+  assert.ok(!wire.includes("Be concise, practical, and tool-aware"));
+  assert.match(wire, /You are a coding agent helping the user with their project\./);
+}
 
 // shouldInlineSystem: short → false
 assert.equal(shouldInlineSystem([{ text: "Short prompt." }]), false);
