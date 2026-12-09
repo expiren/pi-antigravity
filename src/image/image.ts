@@ -15,7 +15,7 @@ import {
 } from "../models/image-catalog.js";
 import { antigravityRequestEnvelope, sanitizeText } from "../utils/util.js";
 
-export const DEFAULT_IMAGE_MODEL = "gemini-3.1-flash-image";
+export const DEFAULT_IMAGE_MODEL = "gemini-nano-banana-3";
 export const IMAGE_ASPECT_RATIOS = [
   "1:1",
   "2:3",

@@ -16,7 +16,7 @@ import type {
   UrlContextMetadata,
 } from "./types.js";
 
-export const DEFAULT_SEARCH_MODEL = "gemini-4-hydrogen-low";
+export const DEFAULT_SEARCH_MODEL = "gemini-3.5-flash-lite";
 
 export function resolveSearchModel(customModel?: string): string {
   const envModel = process.env.ANTIGRAVITY_SEARCH_MODEL?.trim();
@@ -41,8 +41,8 @@ export function resolveSearchModel(customModel?: string): string {
 }
 
 const SEARCH_MODEL_FALLBACKS = [
-  "gemini-4-hydrogen-low",
   "gemini-3.5-flash-lite",
+  "gemini-4-hydrogen-low",
   "gemini-3-flash",
 ];
 

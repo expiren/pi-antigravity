@@ -12,6 +12,7 @@ const IMAGE_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
  * advertises them; they are not part of this seed.
  */
 export const ANTIGRAVITY_IMAGE_MODELS: ProviderModelConfig[] = [
+  imageModel("gemini-nano-banana-3", "Nano Banana 3"),
   imageModel("gemini-3.1-flash-image", "Gemini 3.1 Flash Image"),
 ];
 
@@ -46,29 +47,31 @@ function displayName(info: ModelInfoRaw | undefined, fallback: string): string {
  * ids, including previews. Chat grouping continues to drop these ids.
  */
 export function buildAntigravityImageModels(
-  rawModels?: Record<string, ModelInfoRaw>,
-  imageGenerationModelIds?: string[],
+	rawModels?: Record<string, ModelInfoRaw>,
+	imageGenerationModelIds?: string[],
 ): ProviderModelConfig[] {
-  const models = new Map<string, ProviderModelConfig>(
-    ANTIGRAVITY_IMAGE_MODELS.map((model) => [model.id, model]),
-  );
-  for (const [id, info] of Object.entries(rawModels ?? {})) {
-    if (!isAntigravityImageModelId(id) || info?.isInternal) continue;
-    const existing = models.get(id);
-    models.set(
-      id,
-      existing
-        ? { ...existing, name: displayName(info, existing.name) }
-        : imageModel(id, displayName(info, id)),
-    );
-  }
-  if (imageGenerationModelIds) {
-    for (const id of imageGenerationModelIds) {
-      if (models.has(id) || !isSafeImageModelId(id)) continue;
-      models.set(id, imageModel(id, id));
-    }
-  }
-  return [...models.values()];
+	const seeds = new Map(ANTIGRAVITY_IMAGE_MODELS.map((model) => [model.id, model]));
+	const models = new Map<string, ProviderModelConfig>();
+	// Advertised ids lead, in backend order, so the tool default matches discovery.
+	for (const id of imageGenerationModelIds ?? []) {
+		if (!isSafeImageModelId(id)) continue;
+		const info = rawModels?.[id];
+		models.set(id, imageModel(id, displayName(info, seeds.get(id)?.name ?? id)));
+	}
+	for (const [id, info] of Object.entries(rawModels ?? {})) {
+		if (!isAntigravityImageModelId(id) || info?.isInternal) continue;
+		const existing = models.get(id) ?? seeds.get(id);
+		models.set(
+			id,
+			existing
+				? { ...existing, name: displayName(info, existing.name) }
+				: imageModel(id, displayName(info, id)),
+		);
+	}
+	for (const seed of ANTIGRAVITY_IMAGE_MODELS) {
+		if (!models.has(seed.id)) models.set(seed.id, seed);
+	}
+	return [...models.values()];
 }
 
 function isSafeImageModelId(id: string): boolean {

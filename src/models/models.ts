@@ -335,6 +335,9 @@ export const ANTIGRAVITY_MODEL_ENUM: Record<string, string> = {
   // GPT-OSS
   "gpt-oss-120b": "MODEL_OPENAI_GPT_OSS_120B_MEDIUM",
   "gpt-oss-120b-medium": "MODEL_OPENAI_GPT_OSS_120B_MEDIUM",
+  // Gemini image
+  "gemini-nano-banana-3": "MODEL_PLACEHOLDER_M470",
+  "gemini-3.1-flash-image": "MODEL_PLACEHOLDER_M21",
 };
 
 const modelEnumCache = new Map<string, string>();

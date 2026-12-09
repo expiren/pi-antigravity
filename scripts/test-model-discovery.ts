@@ -123,6 +123,21 @@ assert(
 const withBadIds = buildAntigravityImageModels({}, [""]);
 assert(!withBadIds.some((model) => model.id === ""), "empty string rejected from imageGenerationModelIds");
 
+// ── imageGenerationModelIds ordering leads the image catalog ──
+const orderedIds = buildAntigravityImageModels(
+  { "gemini-3.1-flash-image": info("Gemini 3.1 Flash Image Renamed") },
+  ["gemini-nano-banana-3", "gemini-3.1-flash-image"],
+);
+assert(
+  orderedIds[0]?.id === "gemini-nano-banana-3" && orderedIds[1]?.id === "gemini-3.1-flash-image",
+  "imageGenerationModelIds order leads the image catalog",
+);
+assert(orderedIds[0]?.name === "Nano Banana 3", "seed display name resolves for advertised ids");
+assert(
+  orderedIds[1]?.name === "Gemini 3.1 Flash Image Renamed",
+  "discovered display name wins over the seed name",
+);
+
 // Provider-owned persistence restores routing and dynamic enums before offline/network checks.
 const dynamicCatalog = buildAntigravityCatalog(
   { "gemini-9.9-flash-low": info("Gemini 9.9 Flash (Low)") },

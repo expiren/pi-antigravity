@@ -142,7 +142,7 @@ Model availability, entitlement, quota groups, and resets are returned by the se
 
 The extension registers four built-in tools for Pi agents out of the box with **zero configuration**:
 
-- **`generate_image`**: Generates images via Gemini image models and saves them inside the project directory (default `.pi/generated-images/`). The same models are also registered as Pi 1.0 image models (`antigravity/gemini-3-pro-image`, `antigravity/gemini-3.1-flash-image`) for `models.generateImages` when codemode is on. That path can take reference images but does not save files or accept an aspect ratio; use this tool when either matters. Image models stay out of `/model` — Pi lists only chat models there.
+- **`generate_image`**: Generates images via Gemini image models and saves them inside the project directory (default `.pi/generated-images/`). Defaults to `antigravity/gemini-nano-banana-3` and falls back to `antigravity/gemini-3.1-flash-image`; both are also registered as Pi 1.0 image models for `models.generateImages` when codemode is on. That path can take reference images but does not save files or accept an aspect ratio; use this tool when either matters. Image models stay out of `/model` — Pi lists only chat models there.
 - **`web_search`**: Provider-native Google web search with Grounding. Injects byte-safe citations (`[1]`, `[2]`), automatically resolves Google redirect tracking links into canonical URLs, and lists verified sources.
 - **`url_context`**: Reads and summarizes public URLs. Features native YouTube multimodal understanding (Gemini processes video streams directly) alongside standard web page extraction.
 
@@ -311,7 +311,7 @@ All primary environment variables start with `ANTIGRAVITY_`. The legacy `NOAGY_`
 | `ANTIGRAVITY_CALLBACK_HOST` | Bind OAuth callback to `127.0.0.1`, `::1`, or `localhost` only. Defaults to `127.0.0.1`. |
 | `ANTIGRAVITY_USER_AGENT` | Override the request user-agent. |
 | `ANTIGRAVITY_RUNTIME_MODEL` | Pin requests to a runtime model ID, bypassing discovered/fallback routing. |
-| `ANTIGRAVITY_SEARCH_MODEL` | Override the search model ID (defaults to `gemini-3.8-flash-tiered`). |
+| `ANTIGRAVITY_SEARCH_MODEL` | Override the search model ID (defaults to `gemini-3.5-flash-lite`). |
 | `ANTIGRAVITY_ANALYSIS_MODEL` | Gemini runtime model for `analyze_file` (defaults to `gemini-3.8-flash-tiered`), independent of the main agent and search model. |
 | `ANTIGRAVITY_CATALOG_REFRESH_INTERVAL_MS` | Override catalog refresh TTL in ms. Defaults to 4 hours (`14400000`). Set to `0` to always refresh. |
 | `ANTIGRAVITY_CLIENT_ID` | Use a custom Google OAuth client ID. |

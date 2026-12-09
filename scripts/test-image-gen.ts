@@ -6,6 +6,7 @@ import {
   assertSafeAspectRatio,
   assertSafeImageModel,
   buildImageGenerateRequest,
+  DEFAULT_IMAGE_MODEL,
   generateAntigravityImages,
   imageModelCandidates,
   IMAGE_SIZE_TIERS,
@@ -97,8 +98,13 @@ async function main() {
     "preferred model leads the candidate order",
   );
   assert(
-    imageModelCandidates().includes("gemini-3.1-flash-image"),
-    "default candidate list includes the seed model",
+    DEFAULT_IMAGE_MODEL === "gemini-nano-banana-3",
+    "nano banana 3 is the default image model",
+  );
+  assert(
+    imageModelCandidates()[0] === "gemini-nano-banana-3" &&
+      imageModelCandidates()[1] === "gemini-3.1-flash-image",
+    "default candidate order leads with the advertised model and keeps flash image as fallback",
   );
 
   const decoded = inlineImageData("data:image/jpeg;base64,/9j/4AAQ", "image/png");
