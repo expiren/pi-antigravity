@@ -5,12 +5,14 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { streamGenerateContent } from "../src/client/stream-generate.js";
 import {
   assertSafeAspectRatio,
+  assertSafeBackgroundMode,
   assertSafeImageModel,
   assertSafeThinkingLevel,
   buildImageGenerateRequest,
   DEFAULT_IMAGE_MODEL,
   generateAntigravityImages,
   imageModelCandidates,
+  IMAGE_BACKGROUND_MODES,
   IMAGE_SIZE_TIERS,
   IMAGE_THINKING_LEVELS,
   inlineImageData,
@@ -518,6 +520,149 @@ async function main() {
     globalThis.fetch = originalFetch;
   }
 
+  // ── background mode validation, model-gated serialization, and PNG extension handling ──
+  assert(
+    IMAGE_BACKGROUND_MODES.join(",") === "AUTO,TRANSPARENT,OPAQUE",
+    "IMAGE_BACKGROUND_MODES matches AUTO, TRANSPARENT, OPAQUE",
+  );
+  assert(assertSafeBackgroundMode("auto") === "AUTO", "normalize lowercase AUTO background");
+  assert(
+    assertSafeBackgroundMode("  transparent ") === "TRANSPARENT",
+    "normalize padded/lowercase TRANSPARENT background",
+  );
+  assert(assertSafeBackgroundMode("OPAQUE") === "OPAQUE", "allow OPAQUE background");
+  try {
+    assertSafeBackgroundMode("NONE");
+    fail("expected invalid background mode to throw");
+  } catch (error) {
+    assert(
+      error instanceof Error && /Unsupported background mode/.test(error.message),
+      "reject invalid background mode",
+    );
+  }
+  try {
+    buildImageGenerateRequest(
+      "transparent badge",
+      "gemini-nano-banana-3",
+      "proj-1",
+      "1:1",
+      [],
+      undefined,
+      undefined,
+      "NONE",
+    );
+    fail("expected invalid background in buildImageGenerateRequest to throw");
+  } catch (error) {
+    assert(
+      error instanceof Error && /Unsupported background mode/.test(error.message),
+      "buildImageGenerateRequest validates background mode",
+    );
+  }
+
+  const nanoTransparentReq = buildImageGenerateRequest(
+    "isolated app icon",
+    "gemini-nano-banana-3",
+    "proj-1",
+    "1:1",
+    [],
+    "2K",
+    "HIGH",
+    "transparent",
+  );
+  assert(
+    nanoTransparentReq.request.generationConfig.imageConfig.background === "TRANSPARENT",
+    "nano banana 3 serializes normalized imageConfig.background",
+  );
+  assert(
+    !("imageOutputOptions" in nanoTransparentReq.request.generationConfig),
+    "generationConfig omits imageOutputOptions",
+  );
+  assert(
+    !("background" in nanoUnsetThinkingReq.request.generationConfig.imageConfig),
+    "imageConfig omits background when unset",
+  );
+
+  const flashBackgroundReq = buildImageGenerateRequest(
+    "fallback sticker",
+    "gemini-3.1-flash-image",
+    "proj-1",
+    "1:1",
+    [],
+    undefined,
+    "HIGH",
+    "TRANSPARENT",
+  );
+  assert(
+    !("background" in flashBackgroundReq.request.generationConfig.imageConfig),
+    "imageConfig omits background on gemini-3.1-flash-image fallback model",
+  );
+
+  try {
+    let invalidBgFetched = false;
+    globalThis.fetch = async () => {
+      invalidBgFetched = true;
+      return new Response("unexpected", { status: 500 });
+    };
+    const invalidBgRes = await requestAntigravityImage({
+      apiKey,
+      model: "gemini-nano-banana-3",
+      prompt: "logo",
+      background: "INVALID",
+    });
+    assert(!invalidBgRes.ok && !invalidBgRes.aborted, "requestAntigravityImage rejects invalid background");
+    assert(
+      /Unsupported background mode/.test(invalidBgRes.message),
+      "invalid background mode error surfaced",
+    );
+    assert(!invalidBgFetched, "invalid background mode does not hit network");
+
+    const bgBodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = async (_input, init) => {
+      bgBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response(imageSse(png) + "data: [DONE]\n", { status: 200 });
+    };
+    await requestAntigravityImage({
+      apiKey,
+      model: "gemini-nano-banana-3",
+      prompt: "transparent emblem",
+      background: "  transparent ",
+    });
+    const nanoImageConfig = (
+      bgBodies[0]?.request as { generationConfig?: { imageConfig?: Record<string, unknown> } }
+    )?.generationConfig?.imageConfig;
+    assert(
+      nanoImageConfig?.background === "TRANSPARENT",
+      "requestAntigravityImage sends imageConfig.background on gemini-nano-banana-3",
+    );
+
+    await requestAntigravityImage({
+      apiKey,
+      model: "gemini-3.1-flash-image",
+      prompt: "fallback emblem",
+      background: "TRANSPARENT",
+    });
+    const flashImageConfig = (
+      bgBodies[1]?.request as { generationConfig?: { imageConfig?: Record<string, unknown> } }
+    )?.generationConfig?.imageConfig;
+    assert(
+      flashImageConfig !== undefined && !("background" in flashImageConfig),
+      "requestAntigravityImage omits imageConfig.background on gemini-3.1-flash-image",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // Default path + background-set PNG filename verification
+  const pngSaveDir = await mkdtemp(join(tmpdir(), "pi-antigravity-png-save-"));
+  try {
+    const defaultPngPath = resolveImageSavePath(pngSaveDir, undefined, "image/png");
+    assert(defaultPngPath.endsWith(".png"), `default image/png save path uses .png: ${defaultPngPath}`);
+    const savedDefault = await saveGeneratedImages(pngSaveDir, [{ data: png, mimeType: "image/png" }]);
+    assert(savedDefault.length === 1 && savedDefault[0]!.endsWith(".png"), "default save uses .png extension");
+  } finally {
+    await rm(pngSaveDir, { recursive: true, force: true });
+  }
+
   // ── generate_image tool registration, thinkingLevel schema, modelVersion & fallback reporting ──
   const toolTempDir = await mkdtemp(join(tmpdir(), "pi-antigravity-image-tool-"));
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -560,6 +705,10 @@ async function main() {
     assert(
       JSON.stringify(schemaProps?.thinkingLevel?.enum) === JSON.stringify(IMAGE_THINKING_LEVELS),
       "generate_image schema exposes IMAGE_THINKING_LEVELS enum",
+    );
+    assert(
+      JSON.stringify(schemaProps?.background?.enum) === JSON.stringify(IMAGE_BACKGROUND_MODES),
+      "generate_image schema exposes IMAGE_BACKGROUND_MODES enum",
     );
 
     const toolCtx = {
@@ -687,7 +836,7 @@ async function main() {
       "fallback details record fallback model, modelVersion, fallbackFrom, and omit thinkingLevel",
     );
 
-    // 3. Invalid thinkingLevel on generate_image rejects before hitting network
+    // 3. Invalid thinkingLevel and background on generate_image reject before hitting network
     let toolInvalidFetched = false;
     globalThis.fetch = async () => {
       toolInvalidFetched = true;
@@ -711,6 +860,125 @@ async function main() {
       );
       assert(!toolInvalidFetched, "generate_image invalid thinkingLevel does not hit network");
     }
+
+    try {
+      await imageTool.execute(
+        "call-invalid-bg",
+        { prompt: "bad bg", background: "CLEAR" } as unknown as {
+          prompt: string;
+        },
+        undefined,
+        undefined,
+        toolCtx,
+      );
+      fail("expected invalid background to reject in generate_image");
+    } catch (error) {
+      assert(
+        error instanceof Error && /Unsupported background mode/.test(error.message),
+        "generate_image rejects invalid background",
+      );
+      assert(!toolInvalidFetched, "generate_image invalid background does not hit network");
+    }
+
+    // 4. TRANSPARENT background saves default .png output and reports background on primary, omits on fallback
+    const transparentRequests: Array<Record<string, unknown>> = [];
+    globalThis.fetch = async (_input, init) => {
+      transparentRequests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response(
+        sse({
+          response: {
+            modelVersion: "gemini-nano-banana-3-001",
+            candidates: [
+              {
+                content: {
+                  parts: [{ inlineData: { mimeType: "image/png", data: png } }],
+                },
+              },
+            ],
+          },
+        }) + "data: [DONE]\n",
+        { status: 200 },
+      );
+    };
+    const transparentRes = await imageTool.execute(
+      "call-transparent",
+      { prompt: "transparent sticker", background: "TRANSPARENT" },
+      undefined,
+      undefined,
+      toolCtx,
+    );
+    const transparentText =
+      transparentRes.content[0]?.type === "text" ? transparentRes.content[0].text : "";
+    const transparentDetails = transparentRes.details as {
+      background?: string;
+      savedPaths?: string[];
+    };
+    assert(
+      transparentText.includes("background: TRANSPARENT"),
+      `transparent output reports background mode: ${transparentText}`,
+    );
+    assert(
+      transparentDetails.background === "TRANSPARENT",
+      "transparent details include background: TRANSPARENT",
+    );
+    assert(
+      transparentDetails.savedPaths?.length === 1 &&
+        transparentDetails.savedPaths[0]!.endsWith(".png"),
+      `transparent default output path uses .png: ${transparentDetails.savedPaths?.join(",")}`,
+    );
+    assert(
+      (
+        transparentRequests[0]?.request as {
+          generationConfig?: { imageConfig?: { background?: string }; imageOutputOptions?: unknown };
+        }
+      )?.generationConfig?.imageConfig?.background === "TRANSPARENT" &&
+        !(
+          "imageOutputOptions" in
+          ((
+            transparentRequests[0]?.request as {
+              generationConfig?: Record<string, unknown>;
+            }
+          )?.generationConfig ?? {})
+        ),
+      "generate_image primary request sends imageConfig.background without imageOutputOptions",
+    );
+
+    const bgFallbackRequests: Array<Record<string, unknown>> = [];
+    globalThis.fetch = async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      bgFallbackRequests.push(parsed);
+      if (parsed.model === "gemini-nano-banana-3") {
+        return new Response(JSON.stringify({ error: { message: "model not found" } }), { status: 404 });
+      }
+      return new Response(imageSse(png) + "data: [DONE]\n", { status: 200 });
+    };
+    const bgFallbackRes = await imageTool.execute(
+      "call-bg-fallback",
+      { prompt: "transparent fallback", background: "TRANSPARENT" },
+      undefined,
+      undefined,
+      toolCtx,
+    );
+    const bgFallbackText =
+      bgFallbackRes.content[0]?.type === "text" ? bgFallbackRes.content[0].text : "";
+    const bgFallbackDetails = bgFallbackRes.details as Record<string, unknown>;
+    assert(
+      !(
+        "background" in
+        ((
+          bgFallbackRequests[1]?.request as {
+            generationConfig?: { imageConfig?: Record<string, unknown> };
+          }
+        )?.generationConfig?.imageConfig ?? {})
+      ),
+      "generate_image fallback attempt omits imageConfig.background",
+    );
+    assert(
+      bgFallbackText.includes("fallback from gemini-nano-banana-3") &&
+        !bgFallbackText.includes("background:") &&
+        bgFallbackDetails.background === undefined,
+      `fallback output omits applied background: ${bgFallbackText}`,
+    );
   } finally {
     globalThis.fetch = originalFetch;
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

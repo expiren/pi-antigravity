@@ -36,6 +36,9 @@ export type ImageSizeTier = (typeof IMAGE_SIZE_TIERS)[number];
 export const IMAGE_THINKING_LEVELS = ["MINIMAL", "MEDIUM", "HIGH"] as const;
 export type ImageThinkingLevel = (typeof IMAGE_THINKING_LEVELS)[number];
 
+export const IMAGE_BACKGROUND_MODES = ["AUTO", "TRANSPARENT", "OPAQUE"] as const;
+export type ImageBackgroundMode = (typeof IMAGE_BACKGROUND_MODES)[number];
+
 /**
  * Tool-only preference order, seeded from the image catalog so the two lists
  * cannot drift. The provider operation must not substitute models.
@@ -61,7 +64,7 @@ export type ImageGenerateRequest = {
     systemInstruction: { role: "user"; parts: Array<{ text: string }> };
     labels: Record<string, string>;
     generationConfig: {
-      imageConfig: { aspectRatio: string; imageSize?: string };
+      imageConfig: { aspectRatio: string; imageSize?: string; background?: ImageBackgroundMode };
       candidateCount: number;
       thinkingConfig?: {
         thinkingLevel: ImageThinkingLevel;
@@ -101,15 +104,21 @@ export function assertSafeAspectRatio(ratio: string): ImageAspectRatio {
   );
 }
 
-export function assertSafeThinkingLevel(level: string): ImageThinkingLevel {
-  const trimmed = level.trim();
-  const value = trimmed.toUpperCase();
-  for (const allowed of IMAGE_THINKING_LEVELS) {
-    if (allowed === value) return allowed;
+function assertSafeEnum<T extends string>(value: string, allowed: readonly T[], label: string): T {
+  const trimmed = value.trim();
+  const upper = trimmed.toUpperCase();
+  for (const candidate of allowed) {
+    if (candidate === upper) return candidate;
   }
-  throw new Error(
-    `Unsupported thinking level: ${trimmed}. Use one of ${IMAGE_THINKING_LEVELS.join(", ")}.`,
-  );
+  throw new Error(`Unsupported ${label}: ${trimmed}. Use one of ${allowed.join(", ")}.`);
+}
+
+export function assertSafeThinkingLevel(level: string): ImageThinkingLevel {
+  return assertSafeEnum(level, IMAGE_THINKING_LEVELS, "thinking level");
+}
+
+export function assertSafeBackgroundMode(mode: string): ImageBackgroundMode {
+  return assertSafeEnum(mode, IMAGE_BACKGROUND_MODES, "background mode");
 }
 
 export function resolveImageSavePath(
@@ -157,13 +166,18 @@ function imageRequestBody(
   imageSize?: string,
   thinkingLevel?: string,
   model?: string,
+  background?: string,
 ): Omit<ImageGenerateRequest["request"], "labels" | "sessionId"> {
   const normalizedThinkingLevel =
     thinkingLevel !== undefined ? assertSafeThinkingLevel(thinkingLevel) : undefined;
-  // Live v1internal probes show gemini-nano-banana-3 honors thinkingConfig, while
-  // fallback models (such as gemini-3.1-flash-image) may reject it.
-  const applyThinkingConfig =
-    normalizedThinkingLevel !== undefined && model === DEFAULT_IMAGE_MODEL;
+  const normalizedBackground =
+    background !== undefined ? assertSafeBackgroundMode(background) : undefined;
+  const isNanoBanana3 = model === DEFAULT_IMAGE_MODEL;
+  // Live v1internal probes show gemini-nano-banana-3 honors thinkingConfig and
+  // imageConfig.background, while fallback models (such as gemini-3.1-flash-image)
+  // may reject them.
+  const applyThinkingConfig = normalizedThinkingLevel !== undefined && isNanoBanana3;
+  const applyBackground = normalizedBackground !== undefined && isNanoBanana3;
   const parts: ImageRequestPart[] = [];
   for (const image of images) {
     parts.push({ inlineData: inlineImageData(image.data, image.mimeType) });
@@ -179,6 +193,7 @@ function imageRequestBody(
       imageConfig: {
         aspectRatio,
         ...(imageSize ? { imageSize } : {}),
+        ...(applyBackground ? { background: normalizedBackground } : {}),
       },
       candidateCount: 1,
       ...(applyThinkingConfig
@@ -201,9 +216,18 @@ export function buildImageGenerateRequest(
   images: Array<{ data: string; mimeType: string }> = [],
   imageSize?: string,
   thinkingLevel?: string,
+  background?: string,
 ): ImageGenerateRequest {
   const envelope = antigravityRequestEnvelope(model, false);
-  const body = imageRequestBody(prompt, aspectRatio, images, imageSize, thinkingLevel, model);
+  const body = imageRequestBody(
+    prompt,
+    aspectRatio,
+    images,
+    imageSize,
+    thinkingLevel,
+    model,
+    background,
+  );
   return {
     project: projectId,
     requestId: envelope.requestId,
@@ -333,6 +357,23 @@ function aspectRatioFromMetadata(
   }
 }
 
+function validateOptionalEnum<T extends string>(
+  raw: unknown,
+  name: string,
+  assertFn: (value: string) => T,
+): { ok: true; value: T | undefined } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (typeof raw !== "string") return { ok: false, message: `${name} must be a string.` };
+  try {
+    return { ok: true, value: assertFn(raw) };
+  } catch (error) {
+    return {
+      ok: false,
+      message: error instanceof Error ? error.message : `Unsupported ${name}.`,
+    };
+  }
+}
+
 /**
  * One named model. Does not throw and does not try another model.
  * Callers that want a preference order, including `generate_image`, own that loop.
@@ -344,6 +385,7 @@ export async function requestAntigravityImage(options: {
   aspectRatio?: string;
   imageSize?: string;
   thinkingLevel?: string;
+  background?: string;
   images?: Array<{ data: string; mimeType: string }>;
   signal?: AbortSignal;
 }): Promise<ImageRequestResult> {
@@ -369,21 +411,19 @@ export async function requestAntigravityImage(options: {
   const ratio = aspectRatioFromMetadata(undefined, options.aspectRatio);
   if (!ratio.ok) return { ok: false, aborted: false, message: ratio.message };
 
-  let thinkingLevel: ImageThinkingLevel | undefined;
-  if (options.thinkingLevel !== undefined) {
-    if (typeof options.thinkingLevel !== "string") {
-      return { ok: false, aborted: false, message: "thinkingLevel must be a string." };
-    }
-    try {
-      thinkingLevel = assertSafeThinkingLevel(options.thinkingLevel);
-    } catch (error) {
-      return {
-        ok: false,
-        aborted: false,
-        message: error instanceof Error ? error.message : "Unsupported thinking level.",
-      };
-    }
-  }
+  const thinking = validateOptionalEnum(
+    options.thinkingLevel,
+    "thinkingLevel",
+    assertSafeThinkingLevel,
+  );
+  if (!thinking.ok) return { ok: false, aborted: false, message: thinking.message };
+
+  const background = validateOptionalEnum(
+    options.background,
+    "background",
+    assertSafeBackgroundMode,
+  );
+  if (!background.ok) return { ok: false, aborted: false, message: background.message };
 
   const streamed = await streamGenerateContent({
     apiKey: options.apiKey,
@@ -393,8 +433,9 @@ export async function requestAntigravityImage(options: {
       ratio.ratio,
       options.images ?? [],
       options.imageSize,
-      thinkingLevel,
+      thinking.value,
       model,
+      background.value,
     ),
     signal: options.signal,
   });

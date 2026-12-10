@@ -4,6 +4,7 @@ import { AnalyzeFileSchema, executeAnalyzeFile } from "../files/index.js";
 import { PersistentCredentialSource } from "../runtime/persistent-credential-source.js";
 import { loadAntigravitySettings, updateAntigravitySettings } from "../settings.js";
 import {
+  assertSafeBackgroundMode,
   assertSafeThinkingLevel,
   DEFAULT_IMAGE_MODEL,
   imageModelCandidates,
@@ -11,9 +12,11 @@ import {
   resolveImageSavePath,
   saveGeneratedImages,
   IMAGE_ASPECT_RATIOS,
+  IMAGE_BACKGROUND_MODES,
   IMAGE_SIZE_TIERS,
   IMAGE_THINKING_LEVELS,
   type GeneratedImage,
+  type ImageBackgroundMode,
   type ImageThinkingLevel,
 } from "../image/index.js";
 import {
@@ -174,6 +177,7 @@ type PreferredImage = {
   modelVersion?: string;
   requestedModel: string;
   thinkingLevel?: ImageThinkingLevel;
+  background?: ImageBackgroundMode;
 };
 
 /**
@@ -190,6 +194,7 @@ async function generateWithPreference(options: {
   aspectRatio?: string;
   imageSize?: string;
   thinkingLevel?: string;
+  background?: string;
   images?: Array<{ data: string; mimeType: string }>;
   model?: string;
   signal?: AbortSignal;
@@ -200,6 +205,8 @@ async function generateWithPreference(options: {
     options.thinkingLevel !== undefined
       ? assertSafeThinkingLevel(options.thinkingLevel)
       : undefined;
+  const background =
+    options.background !== undefined ? assertSafeBackgroundMode(options.background) : undefined;
   const triedTokens = new Set<string>();
   const maxRotations = 10;
   const maxRetriesPerAttempt = 3;
@@ -225,6 +232,7 @@ async function generateWithPreference(options: {
           aspectRatio: options.aspectRatio,
           imageSize: options.imageSize,
           thinkingLevel,
+          background,
           images: options.images,
           signal: options.signal,
         });
@@ -237,6 +245,7 @@ async function generateWithPreference(options: {
             ...(attempted.modelVersion ? { modelVersion: attempted.modelVersion } : {}),
             requestedModel,
             ...(thinkingLevel && attempted.model === DEFAULT_IMAGE_MODEL ? { thinkingLevel } : {}),
+            ...(background && attempted.model === DEFAULT_IMAGE_MODEL ? { background } : {}),
           };
         }
         if (attempted.aborted) throw new Error("Request was aborted");
@@ -343,6 +352,12 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
             "Optional Nano Banana 3 reasoning depth ('MINIMAL' for fast drafts, 'MEDIUM' default, 'HIGH' for complex scenes/typography/multi-reference edits).",
         }),
       ),
+      background: Type.Optional(
+        StringEnum(IMAGE_BACKGROUND_MODES, {
+          description:
+            "Background mode ('AUTO', 'TRANSPARENT' for 4-channel RGBA PNGs with alpha transparency, or 'OPAQUE').",
+        }),
+      ),
       referenceImages: Type.Optional(
         Type.Array(Type.String(), {
           description:
@@ -371,6 +386,8 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
         params.thinkingLevel !== undefined
           ? assertSafeThinkingLevel(params.thinkingLevel)
           : undefined;
+      const background =
+        params.background !== undefined ? assertSafeBackgroundMode(params.background) : undefined;
       const credentialSource = new PersistentCredentialSource(runtimeModel);
       if (params.path) resolveImageSavePath(ctx.cwd, params.path);
       const images: Array<{ data: string; mimeType: string }> = [];
@@ -399,6 +416,7 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
         aspectRatio: params.aspectRatio,
         imageSize: params.imageSize,
         thinkingLevel,
+        background,
         images: images.length ? images : undefined,
         model: params.model,
         signal,
@@ -411,6 +429,7 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
           ? [`fallback from ${result.requestedModel}`]
           : []),
         ...(result.thinkingLevel ? [`thinkingLevel: ${result.thinkingLevel}`] : []),
+        ...(result.background ? [`background: ${result.background}`] : []),
       ].join(", ");
       const notes = result.text.join(" ").trim();
       return {
@@ -427,6 +446,7 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
             ? { fallbackFrom: result.requestedModel }
             : {}),
           ...(result.thinkingLevel ? { thinkingLevel: result.thinkingLevel } : {}),
+          ...(result.background ? { background: result.background } : {}),
           savedPaths,
         },
       };
