@@ -26,7 +26,12 @@ export {
   updateRememberedAccount,
   waitForPendingBootstrap,
 } from "./accounts.js";
-export type { AccountAccess, AccountSummary, StoredAccount } from "./accounts.js";
+export type {
+  AccountAccess,
+  AccountSummary,
+  ReadAccountApiKeysOptions,
+  StoredAccount,
+} from "./accounts.js";
 export {
   listQuarantinedAccounts,
   loadQuarantineStore,

@@ -7,7 +7,9 @@ import {
   bootstrapSessionProjects,
   clearAccountSessionCache,
   getActiveApiKey,
+  listAccounts,
   loadAccountStore,
+  readAccountApiKeys,
 } from "../src/auth/accounts.js";
 import { _setOAuthFetch, getApiKey, refreshAntigravityToken } from "../src/auth/oauth.js";
 import {
@@ -26,6 +28,7 @@ import {
 } from "../src/client/index.js";
 import { getModelEnum } from "../src/models/models.js";
 import { buildRequest, streamAntigravity } from "../src/stream/stream.js";
+import { AntigravityDashboardComponent, runAccountsDashboard } from "../src/ui/dashboard.js";
 import { fetchAccountUsage } from "../src/usage/usage.js";
 import { antigravityRequestEnvelope, clearSessionTrajectoryMap } from "../src/utils/util.js";
 
@@ -687,5 +690,324 @@ describe("projectId reconciliation and persistence", () => {
     expect(storeAfterRecovery.accounts["transient@example.com"]?.projectId).toBe(
       "aicode-consumers",
     );
+  });
+});
+
+describe("active-only readAccountApiKeys and dashboard preload prevention", () => {
+  const prevDir = process.env.PI_CODING_AGENT_DIR;
+  const prevProjectId = process.env.ANTIGRAVITY_PROJECT_ID;
+  const prevNoAgyProjectId = process.env.NOAGY_PROJECT_ID;
+  const prevBaseUrl = process.env.ANTIGRAVITY_BASE_URL;
+  const tempDirs: string[] = [];
+
+  function seedThreeExpiredAccounts() {
+    const dir = mkdtempSync(join(tmpdir(), "pi-antigravity-active-only-"));
+    tempDirs.push(dir);
+    process.env.PI_CODING_AGENT_DIR = dir;
+    process.env.ANTIGRAVITY_BASE_URL = "https://daily-cloudcode-pa.googleapis.com";
+    delete process.env.ANTIGRAVITY_PROJECT_ID;
+    delete process.env.NOAGY_PROJECT_ID;
+
+    writeFileSync(
+      join(dir, "pi-antigravity.json"),
+      JSON.stringify({
+        version: 1,
+        activeAccountId: "active@example.com",
+        accounts: {
+          "idle1@example.com": {
+            accountId: "idle1@example.com",
+            email: "idle1@example.com",
+            access: "expired-idle1",
+            refresh: "refresh-idle1",
+            expires: 0,
+            projectId: "proj-idle1",
+            addedAt: 1000,
+            lastUsedAt: 1000,
+          },
+          "active@example.com": {
+            accountId: "active@example.com",
+            email: "active@example.com",
+            access: "expired-active",
+            refresh: "refresh-active",
+            expires: 0,
+            projectId: "proj-active",
+            addedAt: 2000,
+            lastUsedAt: 2000,
+          },
+          "idle2@example.com": {
+            accountId: "idle2@example.com",
+            email: "idle2@example.com",
+            access: "expired-idle2",
+            refresh: "refresh-idle2",
+            expires: 0,
+            projectId: "proj-idle2",
+            addedAt: 3000,
+            lastUsedAt: 3000,
+          },
+        },
+      }),
+    );
+    writeFileSync(join(dir, "auth.json"), JSON.stringify({}));
+    return dir;
+  }
+
+  afterEach(() => {
+    _setAgyTransport(undefined);
+    _setOAuthFetch((...args) => globalThis.fetch(...args));
+    clearProjectCache();
+    clearAccountSessionCache();
+    clearSessionTrajectoryMap();
+    if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevDir;
+    if (prevProjectId === undefined) delete process.env.ANTIGRAVITY_PROJECT_ID;
+    else process.env.ANTIGRAVITY_PROJECT_ID = prevProjectId;
+    if (prevNoAgyProjectId === undefined) delete process.env.NOAGY_PROJECT_ID;
+    else process.env.NOAGY_PROJECT_ID = prevNoAgyProjectId;
+    if (prevBaseUrl === undefined) delete process.env.ANTIGRAVITY_BASE_URL;
+    else process.env.ANTIGRAVITY_BASE_URL = prevBaseUrl;
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("readAccountApiKeys() refreshes only the active account by default, supports explicit targets, and keeps listAccounts() offline", async () => {
+    seedThreeExpiredAccounts();
+    const oauthRefreshes: string[] = [];
+    const loadCodeAssistTokens: string[] = [];
+
+    _setOAuthFetch(async (_input, init) => {
+      const body = String(init?.body ?? "");
+      const match = /refresh_token=([^&]+)/.exec(body);
+      const refresh = decodeURIComponent(match?.[1] ?? "unknown");
+      oauthRefreshes.push(refresh);
+      const who = refresh.replace("refresh-", "");
+      return Response.json({
+        access_token: `fresh-${who}`,
+        expires_in: 3600,
+      });
+    });
+
+    _setAgyTransport(async (url, init) => {
+      const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+      if (url.endsWith(":loadCodeAssist")) {
+        loadCodeAssistTokens.push(token);
+        return Response.json({ cloudaicompanionProject: "aicode-consumers" });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    // listAccounts is strictly offline.
+    const listed = listAccounts();
+    expect(listed.map((a) => a.accountId)).toEqual([
+      "idle1@example.com",
+      "active@example.com",
+      "idle2@example.com",
+    ]);
+    expect(oauthRefreshes).toEqual([]);
+    expect(loadCodeAssistTokens).toEqual([]);
+
+    // Default readAccountApiKeys() refreshes and probes only the 1 active account.
+    const activeRows = await readAccountApiKeys();
+    expect(activeRows.length).toBe(1);
+    expect(activeRows[0]?.accountId).toBe("active@example.com");
+    expect(activeRows[0]?.active).toBe(true);
+    expect(oauthRefreshes).toEqual(["refresh-active"]);
+    expect(loadCodeAssistTokens).toEqual(["fresh-active"]);
+
+    // Explicit [targetId] refreshes only that 1 requested inactive account and keeps active unchanged.
+    const targetedRows = await readAccountApiKeys(["idle2@example.com"]);
+    expect(targetedRows.length).toBe(1);
+    expect(targetedRows[0]?.accountId).toBe("idle2@example.com");
+    expect(targetedRows[0]?.active).toBe(false);
+    expect(oauthRefreshes).toEqual(["refresh-active", "refresh-idle2"]);
+    expect(loadCodeAssistTokens).toEqual(["fresh-active", "fresh-idle2"]);
+    expect(listAccounts().find((a) => a.active)?.accountId).toBe("active@example.com");
+  });
+
+  it("non-TUI/RPC dashboard lists all accounts but probes only the active account", async () => {
+    seedThreeExpiredAccounts();
+    const oauthRefreshes: string[] = [];
+    const transportTokens: Array<{ endpoint: string; token: string }> = [];
+
+    _setOAuthFetch(async (_input, init) => {
+      const body = String(init?.body ?? "");
+      const match = /refresh_token=([^&]+)/.exec(body);
+      const refresh = decodeURIComponent(match?.[1] ?? "");
+      oauthRefreshes.push(refresh);
+      return Response.json({
+        access_token: `fresh-${refresh.replace("refresh-", "")}`,
+        expires_in: 3600,
+      });
+    });
+
+    _setAgyTransport(async (url, init) => {
+      const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+      transportTokens.push({ endpoint: url.split("/v1internal:")[1] ?? url, token });
+      if (url.endsWith(":loadCodeAssist")) {
+        return Response.json({ cloudaicompanionProject: "aicode-consumers" });
+      }
+      if (url.endsWith(":retrieveUserQuotaSummary")) {
+        return Response.json({ groups: [] });
+      }
+      if (url.endsWith(":fetchAvailableModels")) {
+        return Response.json({
+          models: {
+            "gemini-4-hydrogen-low": {
+              displayName: "Gemini 4 Hydrogen (Low)",
+              quotaInfo: { remainingFraction: 0.9 },
+            },
+          },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const originalLog = console.log;
+    const emitted: string[] = [];
+    console.log = (...args: unknown[]) => {
+      emitted.push(args.join(" "));
+    };
+    try {
+      const rpcCtx = {
+        hasUI: false,
+        mode: "rpc",
+      } as unknown as Parameters<typeof runAccountsDashboard>[0];
+      await runAccountsDashboard(rpcCtx);
+    } finally {
+      console.log = originalLog;
+    }
+
+    expect(oauthRefreshes).toEqual(["refresh-active"]);
+    expect(transportTokens.every((t) => t.token === "fresh-active")).toBe(true);
+    const outText = emitted.join("\n");
+    expect(outText).toContain("active");
+    expect(outText).toContain("idle1");
+    expect(outText).toContain("idle2");
+    expect(outText).toContain("idle (not loaded)");
+  });
+
+  it("TUI dashboard loads only active account on open and loads an idle account only on explicit refresh", async () => {
+    seedThreeExpiredAccounts();
+    const oauthRefreshes: string[] = [];
+    const quotaTokens: string[] = [];
+
+    _setOAuthFetch(async (_input, init) => {
+      const body = String(init?.body ?? "");
+      const match = /refresh_token=([^&]+)/.exec(body);
+      const refresh = decodeURIComponent(match?.[1] ?? "");
+      oauthRefreshes.push(refresh);
+      return Response.json({
+        access_token: `fresh-${refresh.replace("refresh-", "")}`,
+        expires_in: 3600,
+      });
+    });
+
+    _setAgyTransport(async (url, init) => {
+      const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+      if (url.endsWith(":loadCodeAssist")) {
+        return Response.json({ cloudaicompanionProject: "aicode-consumers" });
+      }
+      if (url.endsWith(":retrieveUserQuotaSummary")) {
+        quotaTokens.push(token);
+        return Response.json({ groups: [] });
+      }
+      if (url.endsWith(":fetchAvailableModels")) {
+        return Response.json({
+          models: {
+            "gemini-4-hydrogen-low": {
+              displayName: "Gemini 4 Hydrogen (Low)",
+              quotaInfo: { remainingFraction: 0.8 },
+            },
+          },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    let component!: AntigravityDashboardComponent;
+    let done!: (res: { action: "close" }) => void;
+    let resolveOpened!: () => void;
+    const opened = new Promise<void>((r) => {
+      resolveOpened = r;
+    });
+    const plainTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+    const listeners: Array<() => void> = [];
+    const waitUntil = (pred: () => boolean) =>
+      new Promise<void>((resolve) => {
+        const check = () => {
+          if (!pred()) return false;
+          resolve();
+          return true;
+        };
+        if (check()) return;
+        listeners.push(() => {
+          if (check()) {
+            const idx = listeners.indexOf(check);
+            if (idx >= 0) listeners.splice(idx, 1);
+          }
+        });
+      });
+    const notifyChanged = () => {
+      for (const fn of [...listeners]) fn();
+    };
+
+    const tuiCtx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom: (factory: (...args: unknown[]) => AntigravityDashboardComponent) =>
+          new Promise((resolve) => {
+            done = resolve;
+            component = factory(
+              { requestRender: notifyChanged },
+              plainTheme,
+              {
+                matches: (data: string, action: string) => {
+                  if (action === "tui.select.up") return data === "\x1b[A";
+                  if (action === "tui.select.down") return data === "\x1b[B";
+                  return false;
+                },
+              },
+              resolve,
+            );
+            const origUpdateUsage = component.updateRowUsage.bind(component);
+            component.updateRowUsage = (...args) => {
+              origUpdateUsage(...args);
+              notifyChanged();
+            };
+            const origUpdateDoctor = component.updateDoctor.bind(component);
+            component.updateDoctor = (...args) => {
+              origUpdateDoctor(...args);
+              notifyChanged();
+            };
+            resolveOpened();
+          }),
+      },
+    } as unknown as Parameters<typeof runAccountsDashboard>[0];
+
+    const running = runAccountsDashboard(tuiCtx, { initialTab: "accounts" });
+    await opened;
+
+    await waitUntil(() => quotaTokens.includes("fresh-active"));
+    // Give microtasks a beat to confirm no background refresh for idle accounts started.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(oauthRefreshes).toEqual(["refresh-active"]);
+    expect(quotaTokens).toEqual(["fresh-active"]);
+
+    const initialRender = component.render(120).join("\n");
+    expect(initialRender).toContain("idle1");
+    expect(initialRender).toContain("active");
+    expect(initialRender).toContain("idle2");
+    expect(initialRender).toContain("idle (not loaded)");
+
+    // Explicitly move cursor from active (index 1) to idle2 (index 2) and press 'r' to refresh only idle2.
+    component.handleInput("j");
+    component.handleInput("r");
+    await waitUntil(() => quotaTokens.includes("fresh-idle2"));
+    expect(oauthRefreshes).toEqual(["refresh-active", "refresh-idle2"]);
+    expect(quotaTokens).toEqual(["fresh-active", "fresh-idle2"]);
+
+    done({ action: "close" });
+    await running;
   });
 });

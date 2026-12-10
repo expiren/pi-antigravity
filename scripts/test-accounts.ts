@@ -56,7 +56,12 @@ async function testUsageReadDoesNotSwitch(): Promise<void> {
   const beforeUsed = listAccounts().find((entry) => entry.email === "b@example.com")?.lastUsedAt;
   const authPath = join(process.env.PI_CODING_AGENT_DIR!, "auth.json");
   const beforeAuth = JSON.parse(readFileSync(authPath, "utf8")).antigravity.email as string;
-  const rows = await readAccountApiKeys();
+  const activeOnlyRows = await readAccountApiKeys();
+  assert(
+    activeOnlyRows.length === 1 && activeOnlyRows[0]?.email === "a@example.com",
+    "default usage read should return only the active account",
+  );
+  const rows = await readAccountApiKeys(undefined, { includeAll: true });
   assert(beforeActive === "a@example.com", "fixture active account changed");
   assert(
     listAccounts().find((entry) => entry.active)?.email === beforeActive,
@@ -70,7 +75,7 @@ async function testUsageReadDoesNotSwitch(): Promise<void> {
     listAccounts().find((entry) => entry.email === "b@example.com")?.lastUsedAt === beforeUsed,
     "usage read bumped lastUsedAt",
   );
-  assert(rows.length === listAccounts().length, "usage read dropped an account");
+  assert(rows.length === listAccounts().length, "usage read with includeAll dropped an account");
   const parsed = JSON.parse(rows.find((row) => row.email === "b@example.com")?.apiKey || "{}") as {
     token?: string;
     projectId?: string;

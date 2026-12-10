@@ -541,12 +541,22 @@ export async function getActiveApiKey(): Promise<AntigravityApiKey> {
 	throw new Error("No Antigravity OAuth credentials found. Run /login antigravity.");
 }
 
+export type ReadAccountApiKeysOptions = {
+	includeAll?: boolean;
+};
+
 /**
- * Refresh stored accounts enough to read quota, without changing the active account.
+ * Refresh the active account (or explicitly requested accounts) enough to read
+ * quota, without changing the active account.
+ * Defaults to active-account-only unless explicit `accountIds` or `includeAll: true`
+ * is passed so storing many accounts never triggers background refresh bursts.
  * A rotated refresh token is persisted; `lastUsedAt` and `auth.json` stay put unless the
  * already-active access token itself had to be refreshed.
  */
-export async function readAccountApiKeys(accountIds?: readonly string[]): Promise<AccountAccess[]> {
+export async function readAccountApiKeys(
+	accountIds?: readonly string[],
+	options?: ReadAccountApiKeysOptions,
+): Promise<AccountAccess[]> {
 	syncCurrentAuth();
 	const store = loadAccountStore();
 	const activeId = store.activeAccountId;
@@ -554,8 +564,20 @@ export async function readAccountApiKeys(accountIds?: readonly string[]): Promis
 	let dirty = false;
 	const rows: AccountAccess[] = [];
 
-	for (const existing of sortedAccounts(store)) {
-		if (accountIds && !accountIds.includes(existing.accountId)) continue;
+	const allAccounts = sortedAccounts(store);
+	let targets: StoredAccount[];
+	if (accountIds !== undefined) {
+		const requested = new Set(accountIds);
+		targets = allAccounts.filter((account) => requested.has(account.accountId));
+	} else if (options?.includeAll) {
+		targets = allAccounts;
+	} else {
+		const activeAccount =
+			(activeId ? store.accounts[activeId] : undefined) ?? allAccounts[0];
+		targets = activeAccount ? [activeAccount] : [];
+	}
+
+	for (const existing of targets) {
 		const active = existing.accountId === activeId;
 		try {
 			const fresh = await ensureFresh(existing);

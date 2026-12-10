@@ -308,20 +308,22 @@ try {
 	component.handleInput("r");
 	component.handleInput("r");
 	expect(calls.length).toBe(3);
-	remember("other", Date.now() + 600_000);
+	// Leave "other" expired: opening Accounts must only probe the active account
+	// and never trigger background refresh or usage calls for inactive accounts.
 	remember("active", Date.now() + 600_000);
 	const accountsStarted = nextState(
 		() =>
-			calls.filter((url) => url.endsWith(":fetchAvailableModels")).length === 6 &&
-			calls.filter((url) => url.endsWith(":retrieveUserQuotaSummary")).length === 2,
+			calls.filter((url) => url.endsWith(":loadCodeAssist")).length === 1 &&
+			calls.filter((url) => url.endsWith(":retrieveUserQuotaSummary")).length === 1,
 	);
 	component.setTab("accounts");
 	await accountsStarted;
-	expect(calls.filter((url) => url.endsWith(":fetchAvailableModels")).length).toBe(6);
-	expect(calls.filter((url) => url.endsWith(":retrieveUserQuotaSummary")).length).toBe(2);
+	expect(calls.filter((url) => url.endsWith(":fetchAvailableModels")).length).toBe(3);
+	expect(calls.filter((url) => url.endsWith(":retrieveUserQuotaSummary")).length).toBe(1);
 	const dashboardSettled = nextState(() => doctorUpdates === 2);
 	slowSandbox.resolve();
 	await dashboardSettled;
+	expect(component.render(120).join("\n")).toContain("idle (not loaded)");
 
 	// Stale rows can outlive their persisted accounts. Both actions must catch
 	// that rejection and publish a warning rather than abandon a rejected promise.

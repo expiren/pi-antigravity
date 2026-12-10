@@ -4,7 +4,13 @@ import type {
   KeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { isKeyRepeat, matchesKey, truncateToWidth } from "./tui-compat.js";
-import { activateAccount, listAccounts, readAccountApiKeys, removeAccount } from "../auth/index.js";
+import {
+  activateAccount,
+  listAccounts,
+  readAccountApiKeys,
+  removeAccount,
+  type AccountAccess,
+} from "../auth/index.js";
 import { loadAccountStore } from "../auth/accounts.js";
 import { getLastDiagnostics, runWithDiagnostics } from "../diagnostics/index.js";
 import { formatHealthSummary, healthSummary } from "../health/report.js";
@@ -91,7 +97,7 @@ export type DashboardActions = {
   onTabChange?: (tab: DashboardTabId) => void;
   onSwitchAccount?: (target: DashboardAccountRow) => void | Promise<void>;
   onRemoveAccount?: (target: DashboardAccountRow) => void | Promise<void>;
-  onRefreshAccounts?: () => void | Promise<void>;
+  onRefreshAccounts?: (target?: DashboardAccountRow) => void | Promise<void>;
   onRefreshModels?: () => void | Promise<void>;
   onToggleTool?: (name: AntigravityToolName) => void;
   onToggleAllTools?: () => void;
@@ -694,7 +700,7 @@ export class AntigravityDashboardComponent {
 
     if (matchesKey(data, "r")) {
       this.confirmDeleteIndex = undefined;
-      void this.actions.onRefreshAccounts?.();
+      void this.actions.onRefreshAccounts?.(this.rows[this.selectedIndex]);
       return;
     }
 
@@ -1020,11 +1026,28 @@ async function runInteractiveDashboard(
     requestRender?.();
   };
 
-  const refreshAccounts = async (force = false) => {
+  const refreshAccounts = async (refreshOpts?: { force?: boolean; accountIds?: string[] }) => {
     try {
-      const targets = rows.filter((r) => force || !loadedAccounts.has(r.accountId));
-      if (force) {
-        for (const account of access) account.error = undefined;
+      let targets: DashboardAccountRow[];
+      if (refreshOpts?.accountIds) {
+        const requested = new Set(refreshOpts.accountIds);
+        targets = rows.filter(
+          (r) =>
+            requested.has(r.accountId) && (refreshOpts.force || !loadedAccounts.has(r.accountId)),
+        );
+      } else {
+        const activeRow = rows.find((r) => r.active) ?? rows[0];
+        targets =
+          activeRow && (refreshOpts?.force || !loadedAccounts.has(activeRow.accountId))
+            ? [activeRow]
+            : [];
+      }
+      if (targets.length === 0) return;
+      if (refreshOpts?.force) {
+        for (const target of targets) {
+          const entry = access.find((a) => a.accountId === target.accountId);
+          if (entry) entry.error = undefined;
+        }
       }
       await ensureAccess(targets.map((r) => r.accountId));
       if (closed) return;
@@ -1172,6 +1195,10 @@ async function runInteractiveDashboard(
               const switched = await activateAccount(String(target.index));
               rows.forEach((r) => {
                 r.active = r.accountId === switched.accountId;
+                if (r.accountId === switched.accountId && !loadedAccounts.has(switched.accountId)) {
+                  r.loading = true;
+                  r.error = undefined;
+                }
               });
               access.forEach((a) => {
                 a.active = a.accountId === switched.accountId;
@@ -1186,6 +1213,9 @@ async function runInteractiveDashboard(
                 `Switched to Antigravity account: ${target.shortLabel} (${switched.email || switched.accountId})`,
               );
               requestRender?.();
+              if (!loadedAccounts.has(switched.accountId)) {
+                void refreshAccounts({ accountIds: [switched.accountId] });
+              }
             } catch (error) {
               component?.setStatus(
                 `Account switch failed: ${safeDashboardError(error)}`,
@@ -1197,9 +1227,14 @@ async function runInteractiveDashboard(
           onRemoveAccount: async (target) => {
             try {
               const remaining = await removeAccount(String(target.index));
-              access = listAccounts();
-              loadedAccounts.clear();
-              loadedModels.clear();
+              const prevAccessById = new Map(access.map((a) => [a.accountId, a]));
+              access = listAccounts().map((acc) => ({
+                ...acc,
+                apiKey: prevAccessById.get(acc.accountId)?.apiKey,
+                error: prevAccessById.get(acc.accountId)?.error,
+              }));
+              loadedAccounts.delete(target.accountId);
+              loadedModels.delete(target.accountId);
               const shortLabelMap = deriveUniqueShortLabels(access);
               const usageByAccount = new Map(rows.map((r) => [r.accountId, r]));
               rows = access.map((acc, idx) => {
@@ -1210,7 +1245,9 @@ async function runInteractiveDashboard(
                   email: acc.email,
                   shortLabel: shortLabelMap.get(acc.accountId) || acc.email || acc.accountId,
                   active: acc.active,
-                  loading: prev ? prev.loading : true,
+                  loading: prev
+                    ? prev.loading || (acc.active && !loadedAccounts.has(acc.accountId))
+                    : false,
                   usage: prev?.usage,
                   error: prev?.error,
                 };
@@ -1228,6 +1265,9 @@ async function runInteractiveDashboard(
                 `Antigravity account [${target.shortLabel}] unlinked.${remaining ? ` Active account is now ${remaining.email || remaining.accountId}.` : ""}`,
               );
               requestRender?.();
+              if (remaining && !loadedAccounts.has(remaining.accountId)) {
+                void refreshAccounts({ accountIds: [remaining.accountId] });
+              }
             } catch (error) {
               component?.setStatus(
                 `Account removal failed: ${safeDashboardError(error)}`,
@@ -1236,15 +1276,15 @@ async function runInteractiveDashboard(
               requestRender?.();
             }
           },
-          onRefreshAccounts: async () => {
-            for (const row of rows) {
-              row.loading = true;
-              row.error = undefined;
-            }
+          onRefreshAccounts: async (target) => {
+            const row = target ?? rows.find((r) => r.active) ?? rows[0];
+            if (!row) return;
+            row.loading = true;
+            row.error = undefined;
             component?.updateRows(rows);
-            component?.setStatus("⟳ Refreshing all account quotas…", "info");
+            component?.setStatus(`⟳ Refreshing quota for ${row.shortLabel}…`, "info");
             requestRender?.();
-            await refreshAccounts(true);
+            await refreshAccounts({ force: true, accountIds: [row.accountId] });
           },
           onRefreshModels: async () => {
             await refreshModels();
@@ -1318,18 +1358,26 @@ async function runInteractiveDashboard(
 
 async function runHeadlessDashboard(
   ctx: ExtensionCommandContext,
-  access: Awaited<ReturnType<typeof readAccountApiKeys>>,
+  access: AccountAccess[],
   rows: DashboardAccountRow[],
 ): Promise<void> {
+  const activeAccount = access.find((acc) => acc.active) ?? access[0];
+  const probeTargets = access
+    .map((account, index) => ({ account, index }))
+    .filter(
+      ({ account }) =>
+        (activeAccount && account.accountId === activeAccount.accountId) || Boolean(account.apiKey),
+    );
+
   // RPC can forward select(), but not custom() terminal components.
   if (ctx.hasUI) {
     ctx.ui.notify(
-      `Fetching usage for ${access.length} account${access.length === 1 ? "" : "s"}…`,
+      `Fetching usage for ${probeTargets.length} account${probeTargets.length === 1 ? "" : "s"}…`,
       "info",
     );
   }
   await Promise.all(
-    access.map(async (account, index) => {
+    probeTargets.map(async ({ account, index }) => {
       if (!account.apiKey) {
         rows[index].loading = false;
         rows[index].error = redactSecrets(account.error || "No credentials");
@@ -1375,7 +1423,25 @@ export async function runAccountsDashboard(
   options?: RunDashboardOptions,
 ): Promise<void> {
   const interactive = ctx.hasUI && ctx.mode === "tui";
-  const access = interactive ? listAccounts() : await readAccountApiKeys();
+  const summaries = listAccounts();
+  if (!interactive && summaries.length === 0) {
+    emitCommandOutput(ctx, NO_CREDENTIALS, "warning");
+    return;
+  }
+
+  const activeId = (summaries.find((a) => a.active) ?? summaries[0])?.accountId;
+  let access: AccountAccess[];
+  if (interactive) {
+    access = summaries;
+  } else {
+    const activeAccess = await readAccountApiKeys();
+    const byId = new Map(activeAccess.map((entry) => [entry.accountId, entry]));
+    access = summaries.map((acc) => ({
+      ...acc,
+      ...byId.get(acc.accountId),
+    }));
+  }
+
   const shortLabelMap = deriveUniqueShortLabels(access);
   const rows: DashboardAccountRow[] = access.map((acc, index) => ({
     index: index + 1,
@@ -1383,20 +1449,16 @@ export async function runAccountsDashboard(
     email: acc.email,
     shortLabel: shortLabelMap.get(acc.accountId) || acc.email || acc.accountId,
     active: acc.active,
-    loading: true,
+    loading: acc.accountId === activeId,
   }));
 
   const activeIndex = rows.findIndex((r) => r.active);
   const initialIndex = activeIndex >= 0 ? activeIndex : 0;
 
-  if (ctx.hasUI && ctx.mode === "tui") {
+  if (interactive) {
     await runInteractiveDashboard(ctx, access, rows, initialIndex, options);
     return;
   }
 
-  if (access.length === 0) {
-    emitCommandOutput(ctx, NO_CREDENTIALS, "warning");
-    return;
-  }
   await runHeadlessDashboard(ctx, access, rows);
 }

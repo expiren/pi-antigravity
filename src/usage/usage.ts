@@ -750,6 +750,14 @@ export function renderAccountDashboardLines(
     ];
   }
 
+  if (!row.usage) {
+    const idleText = colorizer.dim("[   idle (not loaded)    ]");
+    return [
+      `${line1Prefix}${geminiLabel}${idleText}${activeBadge}`,
+      `${line2Prefix}${claudeLabel}${colorizer.dim("[                      ]")}`,
+    ];
+  }
+
   const quotas = extractDashboardModelQuotas(row.usage, now);
   const g5h = renderQuotaCell("5h", quotas.gemini.shortWindow, colorizer, now);
   const gWk = renderQuotaCell("week", quotas.gemini.weeklyWindow, colorizer, now);
