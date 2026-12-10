@@ -33,6 +33,9 @@ export type ImageAspectRatio = (typeof IMAGE_ASPECT_RATIOS)[number];
 export const IMAGE_SIZE_TIERS = ["1K", "2K", "4K"] as const;
 export type ImageSizeTier = (typeof IMAGE_SIZE_TIERS)[number];
 
+export const IMAGE_THINKING_LEVELS = ["MINIMAL", "MEDIUM", "HIGH"] as const;
+export type ImageThinkingLevel = (typeof IMAGE_THINKING_LEVELS)[number];
+
 /**
  * Tool-only preference order, seeded from the image catalog so the two lists
  * cannot drift. The provider operation must not substitute models.
@@ -60,6 +63,10 @@ export type ImageGenerateRequest = {
     generationConfig: {
       imageConfig: { aspectRatio: string; imageSize?: string };
       candidateCount: number;
+      thinkingConfig?: {
+        thinkingLevel: ImageThinkingLevel;
+        includeThoughts: false;
+      };
     };
     sessionId: string;
   };
@@ -91,6 +98,17 @@ export function assertSafeAspectRatio(ratio: string): ImageAspectRatio {
   }
   throw new Error(
     `Unsupported aspect ratio: ${value}. Use one of ${IMAGE_ASPECT_RATIOS.join(", ")}.`,
+  );
+}
+
+export function assertSafeThinkingLevel(level: string): ImageThinkingLevel {
+  const trimmed = level.trim();
+  const value = trimmed.toUpperCase();
+  for (const allowed of IMAGE_THINKING_LEVELS) {
+    if (allowed === value) return allowed;
+  }
+  throw new Error(
+    `Unsupported thinking level: ${trimmed}. Use one of ${IMAGE_THINKING_LEVELS.join(", ")}.`,
   );
 }
 
@@ -137,7 +155,15 @@ function imageRequestBody(
   aspectRatio: string,
   images: Array<{ data: string; mimeType: string }>,
   imageSize?: string,
+  thinkingLevel?: string,
+  model?: string,
 ): Omit<ImageGenerateRequest["request"], "labels" | "sessionId"> {
+  const normalizedThinkingLevel =
+    thinkingLevel !== undefined ? assertSafeThinkingLevel(thinkingLevel) : undefined;
+  // Live v1internal probes show gemini-nano-banana-3 honors thinkingConfig, while
+  // fallback models (such as gemini-3.1-flash-image) may reject it.
+  const applyThinkingConfig =
+    normalizedThinkingLevel !== undefined && model === DEFAULT_IMAGE_MODEL;
   const parts: ImageRequestPart[] = [];
   for (const image of images) {
     parts.push({ inlineData: inlineImageData(image.data, image.mimeType) });
@@ -155,6 +181,14 @@ function imageRequestBody(
         ...(imageSize ? { imageSize } : {}),
       },
       candidateCount: 1,
+      ...(applyThinkingConfig
+        ? {
+            thinkingConfig: {
+              thinkingLevel: normalizedThinkingLevel,
+              includeThoughts: false,
+            },
+          }
+        : {}),
     },
   };
 }
@@ -166,9 +200,10 @@ export function buildImageGenerateRequest(
   aspectRatio: string,
   images: Array<{ data: string; mimeType: string }> = [],
   imageSize?: string,
+  thinkingLevel?: string,
 ): ImageGenerateRequest {
   const envelope = antigravityRequestEnvelope(model, false);
-  const body = imageRequestBody(prompt, aspectRatio, images, imageSize);
+  const body = imageRequestBody(prompt, aspectRatio, images, imageSize, thinkingLevel, model);
   return {
     project: projectId,
     requestId: envelope.requestId,
@@ -185,12 +220,20 @@ export function buildImageGenerateRequest(
   };
 }
 
+type ImageResponsePart = {
+  thought?: boolean;
+  text?: string;
+  inlineData?: { mimeType?: string; data?: string };
+};
+
 function collectImagesFromParts(
-  parts: Array<{ text?: string; inlineData?: { mimeType?: string; data?: string } }> | undefined,
+  parts: ImageResponsePart[] | undefined,
   images: GeneratedImage[],
   text: string[],
 ): void {
   for (const part of parts || []) {
+    // Thought parts may include intermediate drafts; only surface final outputs.
+    if (part.thought === true) continue;
     if (part.text) text.push(part.text);
     if (part.inlineData?.data) {
       images.push({
@@ -226,29 +269,51 @@ export async function saveGeneratedImages(
 }
 
 export type ImageRequestResult =
-  | { ok: true; images: GeneratedImage[]; text: string[]; model: string }
+  | {
+      ok: true;
+      images: GeneratedImage[];
+      text: string[];
+      model: string;
+      modelVersion?: string;
+    }
   | { ok: false; aborted: boolean; message: string };
+
+function chunkModelVersion(chunk: StreamGenerateChunk): string | undefined {
+  const nested = chunk.response;
+  const nestedVersion =
+    nested && typeof nested === "object" && !Array.isArray(nested)
+      ? (nested as { modelVersion?: unknown }).modelVersion
+      : undefined;
+  const raw =
+    typeof nestedVersion === "string"
+      ? nestedVersion
+      : typeof chunk.modelVersion === "string"
+        ? chunk.modelVersion
+        : undefined;
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : undefined;
+}
 
 function imagesFromChunks(chunks: StreamGenerateChunk[]): {
   images: GeneratedImage[];
   text: string[];
+  modelVersion?: string;
 } {
   const images: GeneratedImage[] = [];
   const text: string[] = [];
+  let modelVersion: string | undefined;
   for (const chunk of chunks) {
+    const version = chunkModelVersion(chunk);
+    if (version) modelVersion = version;
     for (const candidate of chunk.candidates ?? []) {
       const content = candidate.content;
       if (!content || typeof content !== "object") continue;
       const parts = (content as { parts?: unknown }).parts;
       if (!Array.isArray(parts)) continue;
-      collectImagesFromParts(
-        parts as Array<{ text?: string; inlineData?: { mimeType?: string; data?: string } }>,
-        images,
-        text,
-      );
+      collectImagesFromParts(parts as ImageResponsePart[], images, text);
     }
   }
-  return { images, text };
+  return { images, text, ...(modelVersion ? { modelVersion } : {}) };
 }
 
 function aspectRatioFromMetadata(
@@ -278,6 +343,7 @@ export async function requestAntigravityImage(options: {
   prompt: string;
   aspectRatio?: string;
   imageSize?: string;
+  thinkingLevel?: string;
   images?: Array<{ data: string; mimeType: string }>;
   signal?: AbortSignal;
 }): Promise<ImageRequestResult> {
@@ -303,10 +369,33 @@ export async function requestAntigravityImage(options: {
   const ratio = aspectRatioFromMetadata(undefined, options.aspectRatio);
   if (!ratio.ok) return { ok: false, aborted: false, message: ratio.message };
 
+  let thinkingLevel: ImageThinkingLevel | undefined;
+  if (options.thinkingLevel !== undefined) {
+    if (typeof options.thinkingLevel !== "string") {
+      return { ok: false, aborted: false, message: "thinkingLevel must be a string." };
+    }
+    try {
+      thinkingLevel = assertSafeThinkingLevel(options.thinkingLevel);
+    } catch (error) {
+      return {
+        ok: false,
+        aborted: false,
+        message: error instanceof Error ? error.message : "Unsupported thinking level.",
+      };
+    }
+  }
+
   const streamed = await streamGenerateContent({
     apiKey: options.apiKey,
     model,
-    request: imageRequestBody(prompt, ratio.ratio, options.images ?? [], options.imageSize),
+    request: imageRequestBody(
+      prompt,
+      ratio.ratio,
+      options.images ?? [],
+      options.imageSize,
+      thinkingLevel,
+      model,
+    ),
     signal: options.signal,
   });
   if (!streamed.ok) {
@@ -320,7 +409,13 @@ export async function requestAntigravityImage(options: {
       message: parsed.text.join(" ").trim() || "No image data returned.",
     };
   }
-  return { ok: true, images: parsed.images, text: parsed.text, model: streamed.model };
+  return {
+    ok: true,
+    images: parsed.images,
+    text: parsed.text,
+    model: streamed.model,
+    ...(parsed.modelVersion ? { modelVersion: parsed.modelVersion } : {}),
+  };
 }
 
 function imageResult(

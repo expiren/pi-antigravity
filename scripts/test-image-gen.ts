@@ -1,21 +1,25 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { streamGenerateContent } from "../src/client/stream-generate.js";
 import {
   assertSafeAspectRatio,
   assertSafeImageModel,
+  assertSafeThinkingLevel,
   buildImageGenerateRequest,
   DEFAULT_IMAGE_MODEL,
   generateAntigravityImages,
   imageModelCandidates,
   IMAGE_SIZE_TIERS,
+  IMAGE_THINKING_LEVELS,
   inlineImageData,
   requestAntigravityImage,
   resolveImageSavePath,
   saveGeneratedImages,
 } from "../src/image/index.js";
 import { ANTIGRAVITY_IMAGE_API } from "../src/models/image-catalog.js";
+import { registerAntigravityTools } from "../src/tools/index.js";
 
 function fail(message: string): never {
   throw new Error(message);
@@ -344,6 +348,382 @@ async function main() {
     assert(fetchCount <= 3, `404 fast-fail: expected at most 3 fetches, got ${fetchCount}`);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+
+  // ── thinkingLevel validation and model-gated serialization ──
+  assert(
+    IMAGE_THINKING_LEVELS.join(",") === "MINIMAL,MEDIUM,HIGH",
+    "IMAGE_THINKING_LEVELS matches MINIMAL, MEDIUM, HIGH",
+  );
+  assert(assertSafeThinkingLevel("MINIMAL") === "MINIMAL", "allow MINIMAL thinkingLevel");
+  assert(assertSafeThinkingLevel("  high ") === "HIGH", "normalize lowercase/padded thinkingLevel");
+  try {
+    assertSafeThinkingLevel("LOW");
+    fail("expected invalid thinkingLevel to throw");
+  } catch (error) {
+    assert(
+      error instanceof Error && /Unsupported thinking level/.test(error.message),
+      "reject invalid thinkingLevel",
+    );
+  }
+  try {
+    buildImageGenerateRequest("test", "gemini-nano-banana-3", "proj-1", "1:1", [], undefined, "ULTRA");
+    fail("expected invalid thinkingLevel in buildImageGenerateRequest to throw");
+  } catch (error) {
+    assert(
+      error instanceof Error && /Unsupported thinking level/.test(error.message),
+      "buildImageGenerateRequest validates thinkingLevel",
+    );
+  }
+
+  const nanoThinkingReq = buildImageGenerateRequest(
+    "editorial poster with crisp typography",
+    "gemini-nano-banana-3",
+    "proj-1",
+    "16:9",
+    [],
+    "2K",
+    "high",
+  );
+  assert(
+    JSON.stringify(nanoThinkingReq.request.generationConfig.thinkingConfig) ===
+      JSON.stringify({ thinkingLevel: "HIGH", includeThoughts: false }),
+    "nano banana 3 serializes thinkingConfig with includeThoughts=false",
+  );
+  for (const forbidden of ["temperature", "topP", "topK", "seed", "background", "imageOutputOptions"]) {
+    assert(
+      !(forbidden in nanoThinkingReq.request.generationConfig),
+      `generationConfig omits unsupported/sampling parameter ${forbidden}`,
+    );
+  }
+
+  const nanoUnsetThinkingReq = buildImageGenerateRequest(
+    "editorial poster",
+    "gemini-nano-banana-3",
+    "proj-1",
+    "1:1",
+  );
+  assert(
+    !("thinkingConfig" in nanoUnsetThinkingReq.request.generationConfig),
+    "thinkingConfig omitted when thinkingLevel is unset",
+  );
+
+  const flashThinkingReq = buildImageGenerateRequest(
+    "fallback image",
+    "gemini-3.1-flash-image",
+    "proj-1",
+    "1:1",
+    [],
+    undefined,
+    "HIGH",
+  );
+  assert(
+    !("thinkingConfig" in flashThinkingReq.request.generationConfig),
+    "thinkingConfig omitted on gemini-3.1-flash-image even when thinkingLevel is provided",
+  );
+
+  // ── requestAntigravityImage: invalid thinkingLevel, modelVersion capture, thought part skip ──
+  const draftPng = Buffer.from([0x01, 0x02, 0x03, 0x04]).toString("base64");
+  try {
+    let invalidFetched = false;
+    globalThis.fetch = async () => {
+      invalidFetched = true;
+      return new Response("unexpected", { status: 500 });
+    };
+    const invalidLevelResult = await requestAntigravityImage({
+      apiKey,
+      model: "gemini-nano-banana-3",
+      prompt: "cat",
+      thinkingLevel: "INVALID",
+    });
+    assert(!invalidLevelResult.ok && !invalidLevelResult.aborted, "requestAntigravityImage rejects invalid thinkingLevel");
+    assert(
+      /Unsupported thinking level/.test(invalidLevelResult.message),
+      "invalid thinkingLevel error message surfaced",
+    );
+    assert(!invalidFetched, "invalid thinkingLevel does not hit network");
+
+    const seenBodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = async (_input, init) => {
+      seenBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      const thoughtChunk = sse({
+        response: {
+          modelVersion: "gemini-nano-banana-3-preview-001",
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { thought: true, text: "secret internal reasoning" },
+                  { thought: true, inlineData: { mimeType: "image/png", data: draftPng } },
+                ],
+              },
+            },
+          ],
+        },
+      });
+      const finalChunk = sse({
+        response: {
+          modelVersion: "gemini-nano-banana-3-preview-001",
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { text: "final caption" },
+                  { inlineData: { mimeType: "image/png", data: png } },
+                ],
+              },
+            },
+          ],
+        },
+      });
+      return new Response(thoughtChunk + finalChunk + "data: [DONE]\n", { status: 200 });
+    };
+
+    const nanoResult = await requestAntigravityImage({
+      apiKey,
+      model: "gemini-nano-banana-3",
+      prompt: "draw a compass",
+      thinkingLevel: "MEDIUM",
+    });
+    assert(nanoResult.ok, "requestAntigravityImage succeeds on nano banana 3");
+    assert(nanoResult.model === "gemini-nano-banana-3", "preserves requested model");
+    assert(
+      nanoResult.modelVersion === "gemini-nano-banana-3-preview-001",
+      "captures SSE response.modelVersion",
+    );
+    assert(nanoResult.images.length === 1 && nanoResult.images[0]?.data === png, "skips thought inlineData image");
+    assert(nanoResult.text.join(" ") === "final caption", "skips thought text parts");
+    const firstGenConfig = (seenBodies[0]?.request as { generationConfig?: Record<string, unknown> })
+      ?.generationConfig;
+    assert(
+      JSON.stringify(firstGenConfig?.thinkingConfig) ===
+        JSON.stringify({ thinkingLevel: "MEDIUM", includeThoughts: false }),
+      "requestAntigravityImage sends thinkingConfig on gemini-nano-banana-3",
+    );
+
+    const flashResult = await requestAntigravityImage({
+      apiKey,
+      model: "gemini-3.1-flash-image",
+      prompt: "fallback draw",
+      thinkingLevel: "HIGH",
+    });
+    assert(flashResult.ok, "requestAntigravityImage succeeds on gemini-3.1-flash-image");
+    const secondGenConfig = (seenBodies[1]?.request as { generationConfig?: Record<string, unknown> })
+      ?.generationConfig;
+    assert(
+      secondGenConfig !== undefined && !("thinkingConfig" in secondGenConfig),
+      "requestAntigravityImage omits thinkingConfig on gemini-3.1-flash-image",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // ── generate_image tool registration, thinkingLevel schema, modelVersion & fallback reporting ──
+  const toolTempDir = await mkdtemp(join(tmpdir(), "pi-antigravity-image-tool-"));
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevToolBase = process.env.ANTIGRAVITY_BASE_URL;
+  const prevToolAlias = process.env.NOAGY_BASE_URL;
+  const prevToolProject = process.env.ANTIGRAVITY_PROJECT_ID;
+  const prevToolAliasProject = process.env.NOAGY_PROJECT_ID;
+  try {
+    process.env.PI_CODING_AGENT_DIR = toolTempDir;
+    process.env.ANTIGRAVITY_BASE_URL = "https://daily-cloudcode-pa.googleapis.com";
+    delete process.env.NOAGY_BASE_URL;
+    delete process.env.ANTIGRAVITY_PROJECT_ID;
+    delete process.env.NOAGY_PROJECT_ID;
+    await writeFile(
+      join(toolTempDir, "auth.json"),
+      JSON.stringify({
+        antigravity: {
+          type: "oauth",
+          access: "tool-test-token",
+          refresh: "tool-test-refresh",
+          expires: 8_000_000_000_000_000,
+          projectId: "proj-1",
+          email: "image-tool@example.com",
+        },
+      }),
+      "utf8",
+    );
+
+    const registeredTools: Array<Parameters<ExtensionAPI["registerTool"]>[0]> = [];
+    registerAntigravityTools({
+      registerTool: (tool) => registeredTools.push(tool),
+    } as unknown as ExtensionAPI);
+    const imageTool = registeredTools.find((tool) => tool.name === "generate_image");
+    assert(imageTool, "generate_image tool is registered");
+    const schemaProps = (
+      imageTool.parameters as unknown as {
+        properties?: Record<string, { enum?: readonly string[] }>;
+      }
+    ).properties;
+    assert(
+      JSON.stringify(schemaProps?.thinkingLevel?.enum) === JSON.stringify(IMAGE_THINKING_LEVELS),
+      "generate_image schema exposes IMAGE_THINKING_LEVELS enum",
+    );
+
+    const toolCtx = {
+      cwd: toolTempDir,
+      modelRegistry: { getApiKeyForProvider: async () => apiKey },
+    } as unknown as ExtensionContext;
+
+    // 1. Primary success on gemini-nano-banana-3 with thinkingLevel + modelVersion
+    const primaryRequests: Array<Record<string, unknown>> = [];
+    globalThis.fetch = async (_input, init) => {
+      primaryRequests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response(
+        sse({
+          response: {
+            modelVersion: "gemini-nano-banana-3-001",
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { thought: true, inlineData: { mimeType: "image/png", data: draftPng } },
+                    { inlineData: { mimeType: "image/png", data: png } },
+                  ],
+                },
+              },
+            ],
+          },
+        }) + "data: [DONE]\n",
+        { status: 200 },
+      );
+    };
+    const primaryToolRes = await imageTool.execute(
+      "call-primary",
+      { prompt: "sharp signage", thinkingLevel: "HIGH", path: "primary.png" },
+      undefined,
+      undefined,
+      toolCtx,
+    );
+    const primaryText = primaryToolRes.content[0]?.type === "text" ? primaryToolRes.content[0].text : "";
+    const primaryDetails = primaryToolRes.details as Record<string, unknown>;
+    assert(
+      primaryText.includes("gemini-nano-banana-3-001") && primaryText.includes("thinkingLevel: HIGH"),
+      `primary output reports modelVersion and thinkingLevel: ${primaryText}`,
+    );
+    assert(
+      !primaryText.includes("fallback from"),
+      `primary output does not falsely claim fallback: ${primaryText}`,
+    );
+    assert(
+      primaryDetails.model === "gemini-nano-banana-3" &&
+        primaryDetails.modelVersion === "gemini-nano-banana-3-001" &&
+        primaryDetails.thinkingLevel === "HIGH",
+      "primary details record model, modelVersion, and thinkingLevel",
+    );
+    assert(
+      JSON.stringify(
+        (primaryRequests[0]?.request as { generationConfig?: { thinkingConfig?: unknown } })
+          ?.generationConfig?.thinkingConfig,
+      ) === JSON.stringify({ thinkingLevel: "HIGH", includeThoughts: false }),
+      "generate_image primary request forwards thinkingConfig",
+    );
+
+    // 2. Fallback from gemini-nano-banana-3 to gemini-3.1-flash-image omits thinkingConfig and reports fallback
+    const fallbackRequests: Array<Record<string, unknown>> = [];
+    globalThis.fetch = async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      fallbackRequests.push(parsed);
+      if (parsed.model === "gemini-nano-banana-3") {
+        return new Response(JSON.stringify({ error: { message: "model not found" } }), { status: 404 });
+      }
+      return new Response(
+        sse({
+          response: {
+            modelVersion: "gemini-3.1-flash-image-002",
+            candidates: [
+              {
+                content: {
+                  parts: [{ inlineData: { mimeType: "image/png", data: png } }],
+                },
+              },
+            ],
+          },
+        }) + "data: [DONE]\n",
+        { status: 200 },
+      );
+    };
+    const fallbackToolRes = await imageTool.execute(
+      "call-fallback",
+      { prompt: "Fallback scene", thinkingLevel: "HIGH", path: "fallback.png" },
+      undefined,
+      undefined,
+      toolCtx,
+    );
+    const fallbackText =
+      fallbackToolRes.content[0]?.type === "text" ? fallbackToolRes.content[0].text : "";
+    const fallbackDetails = fallbackToolRes.details as Record<string, unknown>;
+    assert(fallbackRequests.length === 2, `expected primary + fallback request, got ${fallbackRequests.length}`);
+    assert(
+      fallbackRequests[0]?.model === "gemini-nano-banana-3" &&
+        JSON.stringify(
+          (fallbackRequests[0]?.request as { generationConfig?: { thinkingConfig?: unknown } })
+            ?.generationConfig?.thinkingConfig,
+        ) === JSON.stringify({ thinkingLevel: "HIGH", includeThoughts: false }),
+      "primary attempt sends thinkingConfig",
+    );
+    assert(
+      fallbackRequests[1]?.model === "gemini-3.1-flash-image" &&
+        !(
+          "thinkingConfig" in
+          ((fallbackRequests[1]?.request as { generationConfig?: Record<string, unknown> })
+            ?.generationConfig ?? {})
+        ),
+      "fallback attempt omits thinkingConfig",
+    );
+    assert(
+      fallbackText.includes("gemini-3.1-flash-image-002") &&
+        fallbackText.includes("fallback from gemini-nano-banana-3") &&
+        !fallbackText.includes("thinkingLevel:"),
+      `fallback output reports served modelVersion and fallback origin: ${fallbackText}`,
+    );
+    assert(
+      fallbackDetails.model === "gemini-3.1-flash-image" &&
+        fallbackDetails.modelVersion === "gemini-3.1-flash-image-002" &&
+        fallbackDetails.fallbackFrom === "gemini-nano-banana-3" &&
+        fallbackDetails.thinkingLevel === undefined,
+      "fallback details record fallback model, modelVersion, fallbackFrom, and omit thinkingLevel",
+    );
+
+    // 3. Invalid thinkingLevel on generate_image rejects before hitting network
+    let toolInvalidFetched = false;
+    globalThis.fetch = async () => {
+      toolInvalidFetched = true;
+      return new Response("unexpected", { status: 500 });
+    };
+    try {
+      await imageTool.execute(
+        "call-invalid",
+        { prompt: "bad level", thinkingLevel: "INVALID" } as unknown as {
+          prompt: string;
+        },
+        undefined,
+        undefined,
+        toolCtx,
+      );
+      fail("expected invalid thinkingLevel to reject in generate_image");
+    } catch (error) {
+      assert(
+        error instanceof Error && /Unsupported thinking level/.test(error.message),
+        "generate_image rejects invalid thinkingLevel",
+      );
+      assert(!toolInvalidFetched, "generate_image invalid thinkingLevel does not hit network");
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevToolBase === undefined) delete process.env.ANTIGRAVITY_BASE_URL;
+    else process.env.ANTIGRAVITY_BASE_URL = prevToolBase;
+    if (prevToolAlias === undefined) delete process.env.NOAGY_BASE_URL;
+    else process.env.NOAGY_BASE_URL = prevToolAlias;
+    if (prevToolProject === undefined) delete process.env.ANTIGRAVITY_PROJECT_ID;
+    else process.env.ANTIGRAVITY_PROJECT_ID = prevToolProject;
+    if (prevToolAliasProject === undefined) delete process.env.NOAGY_PROJECT_ID;
+    else process.env.NOAGY_PROJECT_ID = prevToolAliasProject;
+    await rm(toolTempDir, { recursive: true, force: true });
   }
 
   console.log(

@@ -4,6 +4,7 @@ import { AnalyzeFileSchema, executeAnalyzeFile } from "../files/index.js";
 import { PersistentCredentialSource } from "../runtime/persistent-credential-source.js";
 import { loadAntigravitySettings, updateAntigravitySettings } from "../settings.js";
 import {
+  assertSafeThinkingLevel,
   DEFAULT_IMAGE_MODEL,
   imageModelCandidates,
   requestAntigravityImage,
@@ -11,7 +12,9 @@ import {
   saveGeneratedImages,
   IMAGE_ASPECT_RATIOS,
   IMAGE_SIZE_TIERS,
+  IMAGE_THINKING_LEVELS,
   type GeneratedImage,
+  type ImageThinkingLevel,
 } from "../image/index.js";
 import {
   executeUrlContext,
@@ -164,7 +167,14 @@ export function setAllAntigravityToolsEnabled(
   applyToolStatesToSession(pi, disabled, { names: allNames, enabled });
 }
 
-type PreferredImage = { images: GeneratedImage[]; text: string[]; model: string };
+type PreferredImage = {
+  images: GeneratedImage[];
+  text: string[];
+  model: string;
+  modelVersion?: string;
+  requestedModel: string;
+  thinkingLevel?: ImageThinkingLevel;
+};
 
 /**
  * Preference order for the tool only, with account rotation on quota errors.
@@ -179,18 +189,24 @@ async function generateWithPreference(options: {
   prompt: string;
   aspectRatio?: string;
   imageSize?: string;
+  thinkingLevel?: string;
   images?: Array<{ data: string; mimeType: string }>;
   model?: string;
   signal?: AbortSignal;
 }): Promise<PreferredImage> {
   const candidates = imageModelCandidates(options.model);
+  const requestedModel = candidates[0] ?? DEFAULT_IMAGE_MODEL;
+  const thinkingLevel =
+    options.thinkingLevel !== undefined
+      ? assertSafeThinkingLevel(options.thinkingLevel)
+      : undefined;
   const triedTokens = new Set<string>();
   const maxRotations = 10;
   const maxRetriesPerAttempt = 3;
   const retryDelayMs = 2000;
   let rotations = 0;
   let lastError = "Antigravity image generation failed.";
-  let lastModelId = candidates[0] ?? DEFAULT_IMAGE_MODEL;
+  let lastModelId = requestedModel;
 
   let creds = await options.credentialSource.current();
   triedTokens.add(creds.token);
@@ -208,12 +224,20 @@ async function generateWithPreference(options: {
           prompt: options.prompt,
           aspectRatio: options.aspectRatio,
           imageSize: options.imageSize,
+          thinkingLevel,
           images: options.images,
           signal: options.signal,
         });
         if (attempted.ok) {
           await options.credentialSource.succeeded();
-          return { images: attempted.images, text: attempted.text, model: attempted.model };
+          return {
+            images: attempted.images,
+            text: attempted.text,
+            model: attempted.model,
+            ...(attempted.modelVersion ? { modelVersion: attempted.modelVersion } : {}),
+            requestedModel,
+            ...(thinkingLevel && attempted.model === DEFAULT_IMAGE_MODEL ? { thinkingLevel } : {}),
+          };
         }
         if (attempted.aborted) throw new Error("Request was aborted");
         lastError = attempted.message;
@@ -313,6 +337,12 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
             "Output resolution tier ('1K', '2K', '4K'). Use '4K' for ultra-high resolution.",
         }),
       ),
+      thinkingLevel: Type.Optional(
+        StringEnum(IMAGE_THINKING_LEVELS, {
+          description:
+            "Optional Nano Banana 3 reasoning depth ('MINIMAL' for fast drafts, 'MEDIUM' default, 'HIGH' for complex scenes/typography/multi-reference edits).",
+        }),
+      ),
       referenceImages: Type.Optional(
         Type.Array(Type.String(), {
           description:
@@ -337,6 +367,10 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
       if (!hostKey) throw new Error(NO_CREDENTIALS);
       // Resolve the runtime model for the credential source from the first image candidate.
       const runtimeModel = imageModelCandidates(params.model)[0] ?? DEFAULT_IMAGE_MODEL;
+      const thinkingLevel =
+        params.thinkingLevel !== undefined
+          ? assertSafeThinkingLevel(params.thinkingLevel)
+          : undefined;
       const credentialSource = new PersistentCredentialSource(runtimeModel);
       if (params.path) resolveImageSavePath(ctx.cwd, params.path);
       const images: Array<{ data: string; mimeType: string }> = [];
@@ -364,20 +398,37 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
         prompt: params.prompt,
         aspectRatio: params.aspectRatio,
         imageSize: params.imageSize,
+        thinkingLevel,
         images: images.length ? images : undefined,
         model: params.model,
         signal,
       });
       const savedPaths = await saveGeneratedImages(ctx.cwd, result.images, params.path);
+      const servedModel = result.modelVersion || result.model;
+      const modelInfo = [
+        `model: ${servedModel}`,
+        ...(result.model !== result.requestedModel
+          ? [`fallback from ${result.requestedModel}`]
+          : []),
+        ...(result.thinkingLevel ? [`thinkingLevel: ${result.thinkingLevel}`] : []),
+      ].join(", ");
       const notes = result.text.join(" ").trim();
       return {
         content: [
           {
             type: "text" as const,
-            text: `Saved image to ${savedPaths.join(", ")}${notes ? `. ${notes}` : ""}`,
+            text: `Saved image to ${savedPaths.join(", ")} (${modelInfo})${notes ? `. ${notes}` : ""}`,
           },
         ],
-        details: { model: result.model, savedPaths },
+        details: {
+          model: result.model,
+          ...(result.modelVersion ? { modelVersion: result.modelVersion } : {}),
+          ...(result.model !== result.requestedModel
+            ? { fallbackFrom: result.requestedModel }
+            : {}),
+          ...(result.thinkingLevel ? { thinkingLevel: result.thinkingLevel } : {}),
+          savedPaths,
+        },
       };
     },
   });
