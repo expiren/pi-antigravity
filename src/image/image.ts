@@ -52,18 +52,20 @@ export type ImageRequestPart =
 
 export type ImageGenerateRequest = {
   project: string;
-  model: string;
+  requestId: string;
   request: {
     contents: Array<{ role: "user"; parts: ImageRequestPart[] }>;
     systemInstruction: { role: "user"; parts: Array<{ text: string }> };
+    labels: Record<string, string>;
     generationConfig: {
       imageConfig: { aspectRatio: string; imageSize?: string };
       candidateCount: number;
     };
+    sessionId: string;
   };
-  requestType: "agent";
+  model: string;
   userAgent: "antigravity";
-  requestId: string;
+  requestType: "agent";
 };
 
 function imageExtension(mimeType: string): string {
@@ -135,7 +137,7 @@ function imageRequestBody(
   aspectRatio: string,
   images: Array<{ data: string; mimeType: string }>,
   imageSize?: string,
-): ImageGenerateRequest["request"] {
+): Omit<ImageGenerateRequest["request"], "labels" | "sessionId"> {
   const parts: ImageRequestPart[] = [];
   for (const image of images) {
     parts.push({ inlineData: inlineImageData(image.data, image.mimeType) });
@@ -166,13 +168,20 @@ export function buildImageGenerateRequest(
   imageSize?: string,
 ): ImageGenerateRequest {
   const envelope = antigravityRequestEnvelope(model, false);
+  const body = imageRequestBody(prompt, aspectRatio, images, imageSize);
   return {
     project: projectId,
-    model,
-    request: imageRequestBody(prompt, aspectRatio, images, imageSize),
-    requestType: "agent",
-    userAgent: "antigravity",
     requestId: envelope.requestId,
+    request: {
+      contents: body.contents,
+      systemInstruction: body.systemInstruction,
+      labels: envelope.labels,
+      generationConfig: body.generationConfig,
+      sessionId: envelope.sessionId,
+    },
+    model,
+    userAgent: "antigravity",
+    requestType: "agent",
   };
 }
 

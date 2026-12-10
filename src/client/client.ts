@@ -14,6 +14,14 @@ import type { AntigravityApiKey, AvailableModelsRaw, DynamicModelInfo } from "..
 import { antigravityEnv, asString, escapeRegExp, isRecord } from "../utils/util.js";
 import { antigravityFetch } from "../utils/http.js";
 import { registerDiscoveredModelEnums, registerModelEnum } from "../models/models.js";
+import { antigravityHeaders } from "./fingerprint.js";
+
+export {
+  AGY_CLI_CHANGE_LIST,
+  AGY_CLI_VERSION,
+  antigravityHeaders,
+  defaultUserAgent,
+} from "./fingerprint.js";
 
 export const DEFAULT_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
 export const ENDPOINT_FALLBACKS = [
@@ -23,7 +31,12 @@ export const ENDPOINT_FALLBACKS = [
 ];
 
 const PROJECT_CACHE_TTL_MS = 30 * 60 * 1000;
-const projectCache = new Map<string, { projectId: string | undefined; expiresAt: number }>();
+type LoadCodeAssistCacheEntry = {
+  projectId: string | undefined;
+  enabledCreditTypes?: string[];
+  expiresAt: number;
+};
+const projectCache = new Map<string, LoadCodeAssistCacheEntry>();
 
 const MODEL_CACHE_TTL_MS = 30 * 60 * 1000;
 const modelCache = new Map<string, { result: DynamicModelInfo | undefined; expiresAt: number }>();
@@ -60,41 +73,7 @@ export function endpointCandidates(): string[] {
   return explicit ? [assertSafeApiBaseUrl(explicit)] : ENDPOINT_FALLBACKS;
 }
 
-// Catalog rollouts are gated by the CLI version (1.2.4 omits Gemini 4 Argon).
-const CLI_VERSION = "1.5.23";
-const CLI_CHANGELIST = "1035033525";
-
-const OS_TYPE_MAP = new Map<string, string>([
-  ["win32", "windows"],
-  ["darwin", "darwin"],
-  ["linux", "linux"],
-]);
-
-const ARCH_MAP = new Map<string, string>([
-  ["x64", "amd64"],
-  ["ia32", "386"],
-  ["arm64", "arm64"],
-]);
-
-/** Default User-Agent matching pure Antigravity CLI wire fingerprint. */
-export function defaultUserAgent(
-  platform: string = process.platform,
-  arch: string = process.arch,
-): string {
-  const osType = OS_TYPE_MAP.get(platform) ?? platform;
-  const normalizedArch = ARCH_MAP.get(arch) ?? arch;
-  return `antigravity/cli/${CLI_VERSION} (aidev_client; os_type=${osType}; arch=${normalizedArch}; cl=${CLI_CHANGELIST}; auth_method=consumer)`;
-}
-
-/** HTTP headers for Antigravity API requests matching CLI wire traffic. */
-export function antigravityHeaders(token: string): Record<string, string> {
-  return {
-    Authorization: `Bearer ${token}`,
-    "Content-Type": "application/json",
-    "User-Agent": antigravityEnv("USER_AGENT") || defaultUserAgent(),
-    "Accept-Encoding": "gzip",
-  };
-}
+// User-Agent and header constants live in ./fingerprint.ts (re-exported above).
 
 export function jsonOrTextError(text: string): string {
   try {
@@ -115,13 +94,38 @@ export function parseApiKey(apiKeyRaw: string | undefined): AntigravityApiKey {
   try {
     const parsed = JSON.parse(apiKeyRaw) as Partial<AntigravityApiKey>;
     if (!parsed.token || !parsed.projectId) throw new Error("missing token or projectId");
-    return { token: parsed.token, projectId: parsed.projectId };
+    const enabledCreditTypes = Array.isArray(parsed.enabledCreditTypes)
+      ? parsed.enabledCreditTypes.filter(
+          (item): item is string => typeof item === "string" && item.trim().length > 0,
+        )
+      : undefined;
+    return {
+      token: parsed.token,
+      projectId: parsed.projectId,
+      ...(enabledCreditTypes && enabledCreditTypes.length > 0 ? { enabledCreditTypes } : {}),
+    };
   } catch (error) {
     throw new Error(
       `Invalid Antigravity credentials. Run /login antigravity. (${safeError(error)})`,
       { cause: error },
     );
   }
+}
+
+/** Extract unique credit types from `loadCodeAssist` response `paidTier.availableCredits`. */
+export function extractEnabledCreditTypes(data: unknown): string[] | undefined {
+  if (!isRecord(data) || !isRecord(data.paidTier)) return undefined;
+  const available = data.paidTier.availableCredits;
+  if (!Array.isArray(available)) return undefined;
+  const types: string[] = [];
+  for (const item of available) {
+    if (!isRecord(item)) continue;
+    const creditType = asString(item.creditType)?.trim();
+    if (creditType && !types.includes(creditType)) {
+      types.push(creditType);
+    }
+  }
+  return types.length > 0 ? types : undefined;
 }
 
 export function extractProjectId(data: unknown): string | undefined {
@@ -615,7 +619,47 @@ export function fetchAvailableModelsCatalog(
   });
 }
 
-async function loadCodeAssistUncached(token: string): Promise<string | undefined> {
+export type LoadCodeAssistDetails = {
+  projectId: string | undefined;
+  enabledCreditTypes?: string[];
+};
+
+function cacheLoadCodeAssistEntry(
+  token: string,
+  entry: Omit<LoadCodeAssistCacheEntry, "expiresAt">,
+): void {
+  projectCache.set(token, {
+    ...entry,
+    expiresAt: Date.now() + PROJECT_CACHE_TTL_MS,
+  });
+
+  // Evict oldest entry when the cache exceeds 32 entries (O(1) — Map preserves insertion order).
+  if (projectCache.size > 32) {
+    const oldestKey = projectCache.keys().next().value;
+    if (oldestKey !== undefined) projectCache.delete(oldestKey);
+  }
+}
+
+/** Record an externally fetched `loadCodeAssist` response in the in-memory LRU cache. */
+export function recordLoadCodeAssistResult(token: string, data: unknown): LoadCodeAssistDetails {
+  const projectId = extractProjectId(data);
+  const enabledCreditTypes = extractEnabledCreditTypes(data);
+  const existing = projectCache.get(token);
+  cacheLoadCodeAssistEntry(token, {
+    projectId: projectId ?? existing?.projectId,
+    enabledCreditTypes,
+  });
+  return { projectId: projectId ?? existing?.projectId, enabledCreditTypes };
+}
+
+/** Return cached `enabledCreditTypes` for an access token if known and unexpired. */
+export function getCachedEnabledCreditTypes(token: string): string[] | undefined {
+  const cached = projectCache.get(token);
+  if (!cached || cached.expiresAt <= Date.now()) return undefined;
+  return cached.enabledCreditTypes;
+}
+
+async function loadCodeAssistUncached(token: string): Promise<LoadCodeAssistDetails> {
   const body = JSON.stringify({
     metadata: {
       ideType: "ANTIGRAVITY",
@@ -633,35 +677,40 @@ async function loadCodeAssistUncached(token: string): Promise<string | undefined
       setLastStatus(res.status);
       setLastEndpoint(endpoint);
       if (!res.ok) continue;
-      const project = extractProjectId(await res.json());
-      if (project) return project;
-      return await listCloudAICompanionProjects(token);
+      const data: unknown = await res.json();
+      const enabledCreditTypes = extractEnabledCreditTypes(data);
+      const project = extractProjectId(data);
+      if (project) return { projectId: project, enabledCreditTypes };
+      const fallbackProject = await listCloudAICompanionProjects(token);
+      return { projectId: fallbackProject, enabledCreditTypes };
     } catch (error) {
       setLastError(safeError(error));
     }
   }
-  return undefined;
+  return { projectId: undefined };
 }
 
-/** Discover project id with a short in-memory LRU cache keyed by access token. */
-export async function loadCodeAssist(token: string): Promise<string | undefined> {
+/** Discover project id and available credit types with a short in-memory LRU cache. */
+export async function loadCodeAssistDetails(token: string): Promise<LoadCodeAssistDetails> {
   const cached = projectCache.get(token);
   if (cached && cached.expiresAt > Date.now()) {
     // Refresh LRU order: delete and re-insert so newest is at the end.
     projectCache.delete(token);
     projectCache.set(token, cached);
-    return cached.projectId;
+    return {
+      projectId: cached.projectId,
+      enabledCreditTypes: cached.enabledCreditTypes,
+    };
   }
 
-  const projectId = await loadCodeAssistUncached(token);
-  projectCache.set(token, { projectId, expiresAt: Date.now() + PROJECT_CACHE_TTL_MS });
+  const details = await loadCodeAssistUncached(token);
+  cacheLoadCodeAssistEntry(token, details);
+  return details;
+}
 
-  // Evict oldest entry when the cache exceeds 32 entries (O(1) — Map preserves insertion order).
-  if (projectCache.size > 32) {
-    const oldestKey = projectCache.keys().next().value;
-    if (oldestKey !== undefined) projectCache.delete(oldestKey);
-  }
-  return projectId;
+/** Discover project id with a short in-memory LRU cache keyed by access token. */
+export async function loadCodeAssist(token: string): Promise<string | undefined> {
+  return (await loadCodeAssistDetails(token)).projectId;
 }
 
 export function clearProjectCache(): void {

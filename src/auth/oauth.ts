@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
-import { defaultProjectId, loadCodeAssist } from "../client/client.js";
+import { defaultProjectId, loadCodeAssistDetails } from "../client/client.js";
 import { escapeHtml, antigravityEnv } from "../utils/util.js";
 import { resolveCallbackHost, redactSecrets } from "../utils/security.js";
 import type { AntigravityOAuthCredentials, CallbackServer } from "../types/types.js";
@@ -195,6 +195,15 @@ function credentialEmail(credentials: OAuthCredentials): string | undefined {
   return typeof email === "string" ? email : undefined;
 }
 
+function credentialEnabledCreditTypes(credentials: OAuthCredentials): string[] | undefined {
+  const credits = (credentials as AntigravityOAuthCredentials).enabledCreditTypes;
+  if (!Array.isArray(credits)) return undefined;
+  const filtered = credits.filter(
+    (item): item is string => typeof item === "string" && item.trim().length > 0,
+  );
+  return filtered.length > 0 ? filtered : undefined;
+}
+
 /**
  * Parse a callback URL (or bare query string) pasted by the user from a
  * remote/headless browser that could not reach the local callback server.
@@ -376,16 +385,17 @@ export async function loginAntigravity(
       );
     }
 
-    const [email, discoveredProject] = await Promise.all([
+    const [email, assist] = await Promise.all([
       getUserEmail(tokenData.access_token),
-      loadCodeAssist(tokenData.access_token),
+      loadCodeAssistDetails(tokenData.access_token),
     ]);
     return {
       refresh: tokenData.refresh_token,
       access: tokenData.access_token,
       expires: Date.now() + tokenData.expires_in * 1000 - 5 * 60 * 1000,
-      projectId: discoveredProject || defaultProjectId(email || "antigravity-default"),
+      projectId: assist.projectId || defaultProjectId(email || "antigravity-default"),
       email,
+      ...(assist.enabledCreditTypes ? { enabledCreditTypes: assist.enabledCreditTypes } : {}),
     };
   } finally {
     cleanup();
@@ -393,11 +403,7 @@ export async function loginAntigravity(
 }
 
 /** Permanent OAuth error codes that must not be retried. */
-const PERMANENT_OAUTH_ERRORS = new Set([
-  "invalid_grant",
-  "invalid_client",
-  "unauthorized_client",
-]);
+const PERMANENT_OAUTH_ERRORS = new Set(["invalid_grant", "invalid_client", "unauthorized_client"]);
 
 /** Transient OAuth error codes that should be retried even on HTTP 400. */
 const TRANSIENT_OAUTH_ERRORS = new Set([
@@ -410,7 +416,12 @@ export class OAuthRefreshError extends Error {
   readonly status?: number;
   readonly oauthError?: string;
   readonly retryable: boolean;
-  constructor(message: string, status: number | undefined, oauthError: string | undefined, retryable: boolean) {
+  constructor(
+    message: string,
+    status: number | undefined,
+    oauthError: string | undefined,
+    retryable: boolean,
+  ) {
     super(message);
     this.name = "OAuthRefreshError";
     this.status = status;
@@ -429,8 +440,14 @@ const OAUTH_ATTEMPT_TIMEOUT_MS = 10_000;
 export let _oauthRetrySleep: (ms: number, signal?: AbortSignal) => Promise<void> = (ms, signal) =>
   new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error("Request was aborted"));
-    const onAbort = () => { clearTimeout(timer); reject(new Error("Request was aborted")); };
-    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("Request was aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 /** Test hook: replace the OAuth retry sleep implementation. */
@@ -507,15 +524,20 @@ export async function refreshAntigravityToken(
         refresh_token?: string;
       };
       const existingProjectId = credentialProjectId(credentials);
-      const discoveredProject = existingProjectId ? undefined : await loadCodeAssist(data.access_token);
+      const existingCredits = credentialEnabledCreditTypes(credentials);
+      const assist = existingProjectId ? undefined : await loadCodeAssistDetails(data.access_token);
       const email = credentialEmail(credentials);
+      const enabledCreditTypes = assist?.enabledCreditTypes ?? existingCredits;
       return {
         ...credentials,
         refresh: data.refresh_token || credentials.refresh,
         access: data.access_token,
         expires: Date.now() + data.expires_in * 1000 - 5 * 60 * 1000,
         projectId:
-          existingProjectId || discoveredProject || defaultProjectId(email || "antigravity-default"),
+          existingProjectId ||
+          assist?.projectId ||
+          defaultProjectId(email || "antigravity-default"),
+        ...(enabledCreditTypes && enabledCreditTypes.length > 0 ? { enabledCreditTypes } : {}),
       };
     } catch (err) {
       if (err instanceof OAuthRefreshError) throw err;
@@ -539,9 +561,11 @@ export async function refreshAntigravityToken(
 
 export function getApiKey(credentials: OAuthCredentials): string {
   const email = credentialEmail(credentials);
+  const enabledCreditTypes = credentialEnabledCreditTypes(credentials);
   return JSON.stringify({
     token: credentials.access,
     projectId: credentialProjectId(credentials) || defaultProjectId(email || "antigravity-default"),
+    ...(enabledCreditTypes && enabledCreditTypes.length > 0 ? { enabledCreditTypes } : {}),
   });
 }
 

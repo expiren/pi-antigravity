@@ -318,7 +318,18 @@ export const ANTIGRAVITY_MODEL_ENUM: Record<string, string> = {
   "gemini-3.5-flash": "MODEL_PLACEHOLDER_M20",
   "gemini-3.5-flash-extra-low": "MODEL_PLACEHOLDER_M187",
   "gemini-3.5-flash-low": "MODEL_PLACEHOLDER_M20",
+  "gemini-3-flash": "MODEL_PLACEHOLDER_M18",
   "gemini-3-flash-agent": "MODEL_PLACEHOLDER_M84",
+  "gemini-3.5-flash-lite": "MODEL_PLACEHOLDER_M198",
+  "gemini-3.1-flash-lite": "MODEL_PLACEHOLDER_M50",
+  "gemini-2.5-flash": "MODEL_GOOGLE_GEMINI_2_5_FLASH",
+  "gemini-2.5-flash-thinking": "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING",
+  "gemini-2.5-flash-lite": "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+  // Gemini 4 Neon / Carbon
+  "gemini-4-neon": "MODEL_PLACEHOLDER_M536",
+  "gemini-4-neon-disabled": "MODEL_PLACEHOLDER_M536",
+  "gemini-4-carbon": "MODEL_PLACEHOLDER_M670",
+  "gemini-4-carbon-disabled": "MODEL_PLACEHOLDER_M670",
   // Gemini 3.1 Pro
   "gemini-3.1-pro": "MODEL_PLACEHOLDER_M36",
   "gemini-3.1-pro-low": "MODEL_PLACEHOLDER_M36",

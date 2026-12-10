@@ -43,6 +43,30 @@ export function stableUuid(seed: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+/** Deterministic signed 64-bit integer string from seed. */
+export function stableSessionId(seed: string): string {
+  const bytes = createHash("sha256").update(seed).digest();
+  return String(new DataView(bytes.buffer, bytes.byteOffset, 8).getBigInt64(0, true));
+}
+
+function isInt64String(value: string): boolean {
+  if (!/^-?\d{1,20}$/.test(value)) return false;
+  try {
+    const parsed = BigInt(value);
+    return BigInt.asIntN(64, parsed) === parsed;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSessionId(rawSessionId: string | undefined, fallbackSeed: string): string {
+  const trimmed = rawSessionId?.trim();
+  if (trimmed) {
+    return isInt64String(trimmed) ? trimmed : stableSessionId(`antigravity:session:${trimmed}`);
+  }
+  return stableSessionId(`antigravity:session:${fallbackSeed}`);
+}
+
 export type AntigravityEnvelopeOptions = {
   isClaude?: boolean;
   isNonGemini?: boolean;
@@ -51,26 +75,34 @@ export type AntigravityEnvelopeOptions = {
   requestIndex?: number;
   userTurnIndex?: number;
   trajectoryId?: string;
+  cascadeId?: string;
   conversationId?: string;
+  sessionId?: string;
   lastExecutionId?: string;
 };
 
-const sessionTrajectoryMap = new Map<string, { conversationId: string; trajectoryId: string }>();
+const sessionTrajectoryMap = new Map<
+  string,
+  { cascadeId: string; conversationId: string; trajectoryId: string; sessionId: string }
+>();
 
-/** Stable conversationId and trajectoryId within a multi-turn conversation session. */
+/** Stable cascadeId/conversationId, trajectoryId, and signed int64 sessionId within a session. */
 export function resolveSessionTrajectory(
   context?: {
     messages?: Array<{ role?: string; timestamp?: number; content?: unknown }>;
   },
   sessionId?: string,
-): { conversationId: string; trajectoryId: string } {
+): { cascadeId: string; conversationId: string; trajectoryId: string; sessionId: string } {
   if (sessionId?.trim()) {
     const seed = `session:${sessionId.trim()}`;
     let entry = sessionTrajectoryMap.get(seed);
     if (!entry) {
+      const cascadeId = stableUuid(`antigravity:conv:${seed}`);
       entry = {
-        conversationId: stableUuid(`antigravity:conv:${seed}`),
+        cascadeId,
+        conversationId: cascadeId,
         trajectoryId: stableUuid(`antigravity:traj:${seed}`),
+        sessionId: resolveSessionId(sessionId, cascadeId),
       };
       sessionTrajectoryMap.set(seed, entry);
       if (sessionTrajectoryMap.size > 64) {
@@ -85,7 +117,13 @@ export function resolveSessionTrajectory(
     context?.messages?.find((message) => message.role && message.role !== "system") ??
     context?.messages?.[0];
   if (!firstMsg) {
-    return { conversationId: crypto.randomUUID(), trajectoryId: crypto.randomUUID() };
+    const cascadeId = crypto.randomUUID();
+    return {
+      cascadeId,
+      conversationId: cascadeId,
+      trajectoryId: crypto.randomUUID(),
+      sessionId: resolveSessionId(undefined, cascadeId),
+    };
   }
   const contentSeed =
     typeof firstMsg.content === "string"
@@ -96,9 +134,12 @@ export function resolveSessionTrajectory(
   const seed = `${firstMsg.role || "user"}:${firstMsg.timestamp || ""}:${contentSeed}`;
   let entry = sessionTrajectoryMap.get(seed);
   if (!entry) {
+    const cascadeId = stableUuid(`antigravity:conv:${seed}`);
     entry = {
-      conversationId: stableUuid(`antigravity:conv:${seed}`),
+      cascadeId,
+      conversationId: cascadeId,
       trajectoryId: stableUuid(`antigravity:traj:${seed}`),
+      sessionId: resolveSessionId(undefined, cascadeId),
     };
     sessionTrajectoryMap.set(seed, entry);
     if (sessionTrajectoryMap.size > 64) {
@@ -116,7 +157,13 @@ export function clearSessionTrajectoryMap(): void {
 export function antigravityRequestEnvelope(
   wireModelId: string,
   optionsOrIsClaude: boolean | AntigravityEnvelopeOptions = false,
-): { requestId: string; sessionId: string; labels: Record<string, string> } {
+): {
+  requestId: string;
+  sessionId: string;
+  labels: Record<string, string>;
+  cascadeId: string;
+  trajectoryId: string;
+} {
   const options: AntigravityEnvelopeOptions =
     typeof optionsOrIsClaude === "boolean" ? { isClaude: optionsOrIsClaude } : optionsOrIsClaude;
 
@@ -125,38 +172,38 @@ export function antigravityRequestEnvelope(
   const step = Math.max(1, options.step ?? 1);
   const lastStepIndex = options.lastStepIndex ?? String(Math.max(0, step - 1));
   const requestIndex = options.requestIndex ?? options.userTurnIndex ?? Math.max(0, step - 1);
-  const agentId = options.conversationId || crypto.randomUUID();
+  const cascadeId = options.cascadeId || options.conversationId || crypto.randomUUID();
   const trajectoryId = options.trajectoryId || crypto.randomUUID();
-  const bytes = crypto.getRandomValues(new Uint8Array(8));
-  const sessionId = String(new DataView(bytes.buffer, bytes.byteOffset, 8).getBigInt64(0, true));
+  const sessionId = options.sessionId
+    ? resolveSessionId(options.sessionId, cascadeId)
+    : (() => {
+        const bytes = crypto.getRandomValues(new Uint8Array(8));
+        return String(new DataView(bytes.buffer, bytes.byteOffset, 8).getBigInt64(0, true));
+      })();
 
   const claudeLabel = isClaude ? "true" : "false";
   const nonGeminiLabel = isNonGemini ? "true" : "false";
+  const modelEnum = getModelEnum(wireModelId);
 
+  // Exact 10 agy 1.5.28 CLI labels in alphabetical key order.
   const labels: Record<string, string> = {
+    cascade_id: cascadeId,
     last_step_index: lastStepIndex,
+    ...(modelEnum ? { model_enum: modelEnum } : {}),
     request_id: `${trajectoryId}-${requestIndex}`,
+    root_cascade_id: cascadeId,
     trajectory_id: trajectoryId,
+    trajectory_source: "CORTEX_TRAJECTORY_SOURCE_CLI",
     used_claude: claudeLabel,
     used_claude_conservative: claudeLabel,
     used_non_gemini_model: nonGeminiLabel,
   };
 
-  const modelEnum = getModelEnum(wireModelId);
-  if (modelEnum) {
-    labels.model_enum = modelEnum;
-  }
-
-  // Pure agy CLI wire alignment: last_execution_id is the execution ID of the previous turn.
-  // It is only present on subsequent turns (step > 1), never on the initial turn (step <= 1).
-  if (step > 1) {
-    labels.last_execution_id =
-      options.lastExecutionId || stableUuid(`antigravity:exec:${trajectoryId}:${step - 1}`);
-  }
-
   return {
-    requestId: `agent/${agentId}/${Date.now()}/${trajectoryId}/${step}`,
+    requestId: `agent/${cascadeId}/${Date.now()}/${trajectoryId}/${step}`,
     sessionId,
     labels,
+    cascadeId,
+    trajectoryId,
   };
 }

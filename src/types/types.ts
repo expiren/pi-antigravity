@@ -13,11 +13,13 @@ import type { PricingResolver } from "../models/pricing.js";
 export type AntigravityOAuthCredentials = OAuthCredentials & {
   projectId?: string;
   email?: string;
+  enabledCreditTypes?: string[];
 };
 
 export type AntigravityApiKey = {
   token: string;
   projectId: string;
+  enabledCreditTypes?: string[];
 };
 
 export type DynamicModelInfo = {
@@ -72,6 +74,7 @@ export type AntigravityStreamOptions = Omit<SimpleStreamOptions, "toolChoice"> &
   credentialSource?: CredentialSource;
   /** Display-only estimates, resolved again when usage arrives. */
   pricingResolver?: PricingResolver;
+  enabledCreditTypes?: string[];
 };
 
 export type GeminiTextPart = { text: string; thoughtSignature?: string };
@@ -138,20 +141,21 @@ export type GeminiRequestBody = {
     role: "user";
     parts: GeminiTextPart[];
   };
-  generationConfig?: GeminiGenerationConfig;
   tools?: { functionDeclarations: GeminiFunctionDeclaration[] }[];
-  toolConfig?: GeminiToolConfig;
-  sessionId?: string;
   labels?: Record<string, string>;
+  generationConfig?: GeminiGenerationConfig;
+  sessionId?: string;
+  toolConfig?: GeminiToolConfig;
 };
 
 export type AntigravityGenerateRequest = {
   project: string;
-  model: string;
-  request: GeminiRequestBody;
-  requestType: "agent";
-  userAgent: "antigravity";
   requestId: string;
+  request: GeminiRequestBody;
+  model: string;
+  userAgent: "antigravity";
+  requestType: "agent";
+  enabledCreditTypes?: string[];
 };
 
 export type StreamPart = {
@@ -302,10 +306,16 @@ export type AvailableModelsRaw = {
   imageGenerationModelIds?: string[];
 };
 
+export type LoadCodeAssistCreditRaw = {
+  creditType?: unknown;
+  minimumCreditAmountForUsage?: unknown;
+};
+
 export type TierRaw = {
   id?: unknown;
   name?: unknown;
   description?: unknown;
+  availableCredits?: LoadCodeAssistCreditRaw[];
 };
 
 export type LoadCodeAssistRaw = {

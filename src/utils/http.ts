@@ -1,3 +1,8 @@
+import {
+  fetchWithAgyCliTransport,
+  getAgyTransportOverride,
+  type AgyTransportOptions,
+} from "../client/agy-transport.js";
 import { antigravityEnv } from "./util.js";
 
 /**
@@ -61,11 +66,55 @@ async function getDispatcher(): Promise<unknown> {
   return dispatcherPromise;
 }
 
-/** fetch() bound to this provider's keep-alive connection pool when available. */
+const INITIAL_GLOBAL_FETCH = globalThis.fetch;
+const OFFLINE_FETCH_SYMBOL = Symbol.for("pi-antigravity.offline-fetch");
+
+function isV1InternalHttpsUrl(input: string | URL): boolean {
+  try {
+    const parsed = input instanceof URL ? input : new URL(input);
+    return parsed.protocol === "https:" && parsed.pathname.includes("/v1internal:");
+  } catch {
+    return false;
+  }
+}
+
+function isOfflineFetchGuard(fn: typeof globalThis.fetch): boolean {
+  return Boolean((fn as unknown as Record<symbol, unknown>)[OFFLINE_FETCH_SYMBOL]);
+}
+
+function isLoopbackHost(input: string | URL): boolean {
+  try {
+    const parsed = input instanceof URL ? input : new URL(input);
+    return ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fetch bound to the raw HTTP/1.1 agy transport for `v1internal:*` calls, or
+ * this provider's keep-alive connection pool for non-v1internal requests.
+ */
 export async function antigravityFetch(
   input: string | URL,
   init: RequestInit = {},
+  transportOptions?: AgyTransportOptions,
 ): Promise<Response> {
+  if (isV1InternalHttpsUrl(input)) {
+    const urlString = input instanceof URL ? input.toString() : input;
+    const override = getAgyTransportOverride();
+    if (override) {
+      return override(urlString, init, transportOptions);
+    }
+    if (globalThis.fetch !== INITIAL_GLOBAL_FETCH) {
+      return globalThis.fetch(input, init);
+    }
+    if (isOfflineFetchGuard(globalThis.fetch) && !isLoopbackHost(input)) {
+      return globalThis.fetch(input, init);
+    }
+    return fetchWithAgyCliTransport(urlString, init, transportOptions);
+  }
+
   const dispatcher = await getDispatcher();
   if (!dispatcher) return fetch(input, init);
   return fetch(input, { ...init, dispatcher } as DispatcherInit);

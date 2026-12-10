@@ -281,9 +281,15 @@ export async function getAccountApiKey(accountId: string): Promise<AntigravityAp
 
 export function apiKeyFor(account: StoredAccount): AntigravityApiKey {
 	const email = account.email?.trim();
+	const enabledCreditTypes = Array.isArray(account.enabledCreditTypes)
+		? account.enabledCreditTypes.filter(
+				(item): item is string => typeof item === "string" && item.trim().length > 0,
+			)
+		: undefined;
 	return {
 		token: account.access,
 		projectId: account.projectId || defaultProjectId(email || "antigravity-default"),
+		...(enabledCreditTypes && enabledCreditTypes.length > 0 ? { enabledCreditTypes } : {}),
 	};
 }
 

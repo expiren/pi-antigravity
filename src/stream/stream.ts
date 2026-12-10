@@ -16,12 +16,17 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
+	AgyResponseHeaderTimeoutError,
+	AgyResponseIdleTimeoutError,
+} from "../client/agy-transport.js";
+import {
 	antigravityHeaders,
 	endpointCandidates,
 	fetchAvailableRuntimeModel,
 	formatRequestDiagnostics,
+	getCachedEnabledCreditTypes,
 	jsonOrTextError,
-	loadCodeAssist,
+	loadCodeAssistDetails,
 	parseApiKey,
 	resolveProjectId,
 } from "../client/client.js";
@@ -40,9 +45,7 @@ import {
 	AntigravityRequestType,
 	AntigravityUserAgent,
 	GeminiRole,
-	GeminiToolCallingMode,
 	StopReason,
-	ToolChoice,
 } from "../types/enums.js";
 import { isIneligibleAccountFailure } from "../health/classification.js";
 import {
@@ -81,7 +84,7 @@ import {
 	resolveSessionTrajectory,
 	sanitizeText,
 } from "../utils/util.js";
-import { antigravityFetch, prewarmConnection } from "../utils/http.js";
+import { antigravityFetch } from "../utils/http.js";
 import { isHardQuotaWall } from "../runtime/retry.js";
 
 export { ANTIGRAVITY_API };
@@ -1042,15 +1045,6 @@ export function convertTools(
 	return [{ functionDeclarations }];
 }
 
-function mapToolChoiceMode(
-	toolChoice: AntigravityStreamOptions["toolChoice"],
-): GeminiToolCallingMode {
-	if (toolChoice === ToolChoice.None) return GeminiToolCallingMode.None;
-	if (toolChoice === ToolChoice.Any || toolChoice === ToolChoice.Required)
-		return GeminiToolCallingMode.Any;
-	return GeminiToolCallingMode.Auto;
-}
-
 /** Neutralize Pi/Pi-Bolt/OpenCode harness fingerprints that trigger false 429 on consumer endpoints. */
 export function sanitizeSystemPrompt(text: string): string {
 	return text
@@ -1179,11 +1173,11 @@ export function buildRequest(
 		});
 	}
 
-	const request: GeminiRequestBody = { contents };
+	let systemInstruction: GeminiRequestBody["systemInstruction"];
 	if (shouldInlineSystem(systemParts)) {
 		inlineSystemInstruction(contents, systemParts, injectedPlaceholderTurn);
 	} else {
-		request.systemInstruction = {
+		systemInstruction = {
 			role: GeminiRole.User,
 			parts: systemParts,
 		};
@@ -1216,20 +1210,8 @@ export function buildRequest(
 			);
 		}
 	}
-	if (Object.keys(generationConfig).length) request.generationConfig = generationConfig;
-
 	const isClaude = model.id.startsWith("claude-") || runtimeModel.startsWith("claude-");
 	const tools = convertTools(currentTools, isClaude || model.id.startsWith("gpt-oss-"));
-	if (tools) {
-		request.tools = tools;
-	}
-	if (options.toolChoice && options.toolChoice !== ToolChoice.Auto) {
-		request.toolConfig = {
-			functionCallingConfig: {
-				mode: mapToolChoiceMode(options.toolChoice),
-			},
-		};
-	}
 
 	const isNonGemini =
 		isClaude ||
@@ -1237,18 +1219,21 @@ export function buildRequest(
 		runtimeModel.startsWith("gpt-oss-") ||
 		(!model.id.startsWith("gemini-") && !runtimeModel.startsWith("gemini-"));
 
-	// Pure agy CLI wire alignment:
+	// Pure agy 1.5.28 CLI wire alignment:
 	// - step in requestId (.../<step>) equals contents.length (total content blocks)
 	// - last_step_index is 0-based index of the last content block (contents.length - 1)
 	// - request_id is ${trajectoryId}-${requestIndex} (0-based HTTP request sequence counter)
 	//   In multi-turn agent loops (with tools), every completed assistant response increments the request counter.
-	const step = Math.max(1, request.contents.length);
-	const lastStepIndex = String(Math.max(0, request.contents.length - 1));
+	const step = Math.max(1, contents.length);
+	const lastStepIndex = String(Math.max(0, contents.length - 1));
 	const requestIndex = transcript.messages.filter(
 		(m) => m.role === "assistant" && m.stopReason !== "error" && m.stopReason !== "aborted",
 	).length;
 
-	const { conversationId, trajectoryId } = resolveSessionTrajectory(transcript, options.sessionId);
+	const { cascadeId, trajectoryId, sessionId } = resolveSessionTrajectory(
+		transcript,
+		options.sessionId,
+	);
 
 	const envelope = antigravityRequestEnvelope(runtimeModel, {
 		isClaude,
@@ -1256,19 +1241,34 @@ export function buildRequest(
 		step,
 		lastStepIndex,
 		requestIndex,
-		conversationId,
+		cascadeId,
 		trajectoryId,
+		sessionId,
 	});
-	request.sessionId = options.sessionId || envelope.sessionId;
-	request.labels = envelope.labels;
+
+	// Exact agy 1.5.28 request key order:
+	// contents, systemInstruction, tools, labels, generationConfig, sessionId (no toolConfig).
+	const request: GeminiRequestBody = {
+		contents,
+		...(systemInstruction ? { systemInstruction } : {}),
+		...(tools ? { tools } : {}),
+		labels: envelope.labels,
+		...(Object.keys(generationConfig).length ? { generationConfig } : {}),
+		sessionId: envelope.sessionId,
+	};
+
+	const enabledCreditTypes = options.enabledCreditTypes?.filter(
+		(credit) => credit.trim().length > 0,
+	);
 
 	return {
 		project: projectId,
-		model: runtimeModel,
-		request,
-		requestType: AntigravityRequestType.Agent,
-		userAgent: AntigravityUserAgent.Antigravity,
 		requestId: envelope.requestId,
+		request,
+		model: runtimeModel,
+		userAgent: AntigravityUserAgent.Antigravity,
+		requestType: AntigravityRequestType.Agent,
+		...(enabledCreditTypes && enabledCreditTypes.length > 0 ? { enabledCreditTypes } : {}),
 	};
 }
 
@@ -1863,15 +1863,18 @@ export function streamAntigravity(
 				creds = parseApiKey(undefined);
 			}
 			const triedAccessTokens = new Set<string>([creds.token]);
-			const primaryEndpoint = endpointCandidates()[0];
-			if (primaryEndpoint) prewarmConnection(primaryEndpoint);
 			// Skip loadCodeAssist roundtrip when credentials already carry a projectId.
-			const warmedProject = creds.projectId ? null : await loadCodeAssist(creds.token);
+			const warmedAssist = creds.projectId ? null : await loadCodeAssistDetails(creds.token);
 			let projectId = resolveProjectId({
 				token: creds.token,
-				warmedProject,
+				warmedProject: warmedAssist?.projectId ?? null,
 				credentialProjectId: creds.projectId,
 			});
+			let enabledCreditTypes =
+				opts.enabledCreditTypes ??
+				creds.enabledCreditTypes ??
+				warmedAssist?.enabledCreditTypes ??
+				getCachedEnabledCreditTypes(creds.token);
 			setLastProjectId(projectId);
 
 			let triedDynamicDiscovery = false;
@@ -1927,12 +1930,22 @@ export function streamAntigravity(
 									token: creds.token,
 									credentialProjectId: creds.projectId,
 								});
+								enabledCreditTypes =
+									opts.enabledCreditTypes ??
+									creds.enabledCreditTypes ??
+									getCachedEnabledCreditTypes(creds.token);
 								setLastProjectId(projectId);
 							}
 						}
 						setLastResolvedRuntimeModel(runtimeModel, model.id);
 						const body = JSON.stringify(
-							buildRequest(model, context, projectId, opts, runtimeModel),
+							buildRequest(
+								model,
+								context,
+								projectId,
+								{ ...opts, enabledCreditTypes },
+								runtimeModel,
+							),
 						);
 
 						for (const endpoint of endpointCandidates()) {
@@ -1989,7 +2002,13 @@ export function streamAntigravity(
 						if (antigravityEnv("DEBUG_DUMP") === "1") {
 							try {
 								const body = JSON.stringify(
-									buildRequest(model, context, projectId, opts, runtimeModel),
+									buildRequest(
+										model,
+										context,
+										projectId,
+										{ ...opts, enabledCreditTypes },
+										runtimeModel,
+									),
 								);
 								let parsedBody: unknown = body;
 								try {
@@ -2049,7 +2068,12 @@ export function streamAntigravity(
 					received = await streamResponse(response, stream, output, model, undefined, opts.pricingResolver);
 					if (received) break;
 					throw new RecoverableStreamError("Antigravity API returned an empty response");
-				} catch (error) {
+				} catch (rawError) {
+					const error =
+						rawError instanceof AgyResponseHeaderTimeoutError ||
+						rawError instanceof AgyResponseIdleTimeoutError
+							? new RecoverableStreamError(rawError.message, { cause: rawError })
+							: rawError;
 					let retryAccount = true;
 					if (
 						response &&
@@ -2104,7 +2128,7 @@ export function streamAntigravity(
 						await _rotationSleep(backoff + jitter, opts.signal);
 					}
 					const next = await credentialSource?.rotate(triedAccessTokens);
-					if (opts.signal?.aborted) throw new Error("Request was aborted", { cause: error });
+					if (opts.signal?.aborted) throw new Error("Request was aborted", { cause: rawError });
 					if (!next || triedAccessTokens.has(next.token)) {
 						throw exhausted("no eligible untried account");
 					}
@@ -2112,12 +2136,17 @@ export function streamAntigravity(
 					triedAccessTokens.add(next.token);
 					creds = next;
 					requestHeaders = antigravityHeaders(creds.token);
-					const switchedProject = creds.projectId ? null : await loadCodeAssist(creds.token);
+					const switchedAssist = creds.projectId ? null : await loadCodeAssistDetails(creds.token);
 					projectId = resolveProjectId({
 						token: creds.token,
-						warmedProject: switchedProject,
+						warmedProject: switchedAssist?.projectId ?? null,
 						credentialProjectId: creds.projectId,
 					});
+					enabledCreditTypes =
+						opts.enabledCreditTypes ??
+						creds.enabledCreditTypes ??
+						switchedAssist?.enabledCreditTypes ??
+						getCachedEnabledCreditTypes(creds.token);
 					setLastProjectId(projectId);
 				}
 			}

@@ -12,7 +12,7 @@ import {
   stableProjectId,
 } from "../src/client/index.js";
 import { getLastDiagnostics, resetDiagnosticsForTests } from "../src/diagnostics/index.js";
-import { GeminiToolCallingMode, StopReason, ToolChoice } from "../src/types/enums.js";
+import { StopReason, ToolChoice } from "../src/types/enums.js";
 import {
   ANTIGRAVITY_MODELS,
   getMaxOutputTokens,
@@ -1440,27 +1440,27 @@ assert.equal(flashLiteCost?.output, 2.5);
     process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch;
   assert.equal(
     defaultUserAgent(),
-    `antigravity/cli/1.5.23 (aidev_client; os_type=${expectedOs}; arch=${expectedArch}; cl=1035033525; auth_method=consumer)`,
+    `antigravity/cli/1.5.28 (aidev_client; os_type=${expectedOs}; arch=${expectedArch}; cl=1040625269; auth_method=consumer)`,
   );
   assert.equal(
     defaultUserAgent("win32", "x64"),
-    "antigravity/cli/1.5.23 (aidev_client; os_type=windows; arch=amd64; cl=1035033525; auth_method=consumer)",
+    "antigravity/cli/1.5.28 (aidev_client; os_type=windows; arch=amd64; cl=1040625269; auth_method=consumer)",
   );
   assert.equal(
     defaultUserAgent("darwin", "arm64"),
-    "antigravity/cli/1.5.23 (aidev_client; os_type=darwin; arch=arm64; cl=1035033525; auth_method=consumer)",
+    "antigravity/cli/1.5.28 (aidev_client; os_type=darwin; arch=arm64; cl=1040625269; auth_method=consumer)",
   );
   assert.equal(
     defaultUserAgent("linux", "x64"),
-    "antigravity/cli/1.5.23 (aidev_client; os_type=linux; arch=amd64; cl=1035033525; auth_method=consumer)",
+    "antigravity/cli/1.5.28 (aidev_client; os_type=linux; arch=amd64; cl=1040625269; auth_method=consumer)",
   );
   assert.equal(
     defaultUserAgent("linux", "ia32"),
-    "antigravity/cli/1.5.23 (aidev_client; os_type=linux; arch=386; cl=1035033525; auth_method=consumer)",
+    "antigravity/cli/1.5.28 (aidev_client; os_type=linux; arch=386; cl=1040625269; auth_method=consumer)",
   );
   assert.equal(
     defaultUserAgent("freebsd", "riscv64"),
-    "antigravity/cli/1.5.23 (aidev_client; os_type=freebsd; arch=riscv64; cl=1035033525; auth_method=consumer)",
+    "antigravity/cli/1.5.28 (aidev_client; os_type=freebsd; arch=riscv64; cl=1040625269; auth_method=consumer)",
   );
 }
 
@@ -1491,19 +1491,36 @@ try {
   if (savedNoagyUserAgent !== undefined) process.env.NOAGY_USER_AGENT = savedNoagyUserAgent;
   else delete process.env.NOAGY_USER_AGENT;
 }
-// Wire fingerprint: Envelope & labels normalization (PR 4)
+const EXPECTED_10_LABEL_KEYS = [
+  "cascade_id",
+  "last_step_index",
+  "model_enum",
+  "request_id",
+  "root_cascade_id",
+  "trajectory_id",
+  "trajectory_source",
+  "used_claude",
+  "used_claude_conservative",
+  "used_non_gemini_model",
+];
+
+// Wire fingerprint: Envelope & labels normalization (agy 1.5.28)
 // 1. antigravityRequestEnvelope backwards compatibility and options support
 const envDefault = antigravityRequestEnvelope("gemini-3.7-flash-high", false);
+assert.deepEqual(Object.keys(envDefault.labels), EXPECTED_10_LABEL_KEYS);
 assert.equal(envDefault.labels.last_step_index, "0");
 assert.equal(envDefault.labels.request_id, `${envDefault.labels.trajectory_id}-0`);
+assert.equal(envDefault.labels.root_cascade_id, envDefault.labels.cascade_id);
+assert.equal(envDefault.labels.trajectory_source, "CORTEX_TRAJECTORY_SOURCE_CLI");
 assert.equal(envDefault.labels.used_claude, "false");
 assert.equal(envDefault.labels.used_claude_conservative, "false");
 assert.equal(envDefault.labels.used_non_gemini_model, "false");
-assert.equal(envDefault.labels.last_execution_id, undefined);
 assert.equal(envDefault.labels.model_enum, "MODEL_PLACEHOLDER_M298");
 assert.match(envDefault.requestId, /^agent\/[0-9a-f-]+\/\d+\/[0-9a-f-]+\/1$/);
+assert.ok(envDefault.requestId.startsWith(`agent/${envDefault.labels.cascade_id}/`));
 
 const envClaude = antigravityRequestEnvelope("claude-sonnet-4-6", true);
+assert.deepEqual(Object.keys(envClaude.labels), EXPECTED_10_LABEL_KEYS);
 assert.equal(envClaude.labels.last_step_index, "0");
 assert.equal(envClaude.labels.used_claude, "true");
 assert.equal(envClaude.labels.used_claude_conservative, "true");
@@ -1514,25 +1531,13 @@ const envMultiTurn = antigravityRequestEnvelope("gpt-oss-120b-medium", {
   isNonGemini: true,
   step: 3,
 });
+assert.deepEqual(Object.keys(envMultiTurn.labels), EXPECTED_10_LABEL_KEYS);
 assert.equal(envMultiTurn.labels.last_step_index, "2");
-assert.match(envMultiTurn.labels.last_execution_id, /^[0-9a-f-]{36}$/);
 assert.equal(envMultiTurn.labels.request_id, `${envMultiTurn.labels.trajectory_id}-2`);
 assert.equal(envMultiTurn.labels.used_claude, "false");
 assert.equal(envMultiTurn.labels.used_non_gemini_model, "true");
 assert.equal(envMultiTurn.labels.model_enum, "MODEL_OPENAI_GPT_OSS_120B_MEDIUM");
 assert.match(envMultiTurn.requestId, /^agent\/[0-9a-f-]+\/\d+\/[0-9a-f-]+\/3$/);
-
-const envInitialWithOverride = antigravityRequestEnvelope("gemini-3.7-flash-high", {
-  step: 1,
-  lastExecutionId: "should-be-ignored-on-step-1",
-});
-assert.equal(envInitialWithOverride.labels.last_execution_id, undefined);
-
-const envSubsequentWithOverride = antigravityRequestEnvelope("gemini-3.7-flash-high", {
-  step: 2,
-  lastExecutionId: "custom-id-on-step-2",
-});
-assert.equal(envSubsequentWithOverride.labels.last_execution_id, "custom-id-on-step-2");
 
 // 2. buildRequest wire labels across models
 const claudeSonnetModel = { ...model, id: "claude-sonnet-4-6" } as typeof model;
@@ -1573,8 +1578,9 @@ const reqChatB_1 = buildRequest(
   "gemini-4-hydrogen-high",
 );
 assert.notEqual(reqChatA_1.request.labels?.trajectory_id, reqChatB_1.request.labels?.trajectory_id);
-assert.equal(reqChatA_1.request.labels?.last_execution_id, undefined);
-assert.equal(reqChatB_1.request.labels?.last_execution_id, undefined);
+assert.notEqual(reqChatA_1.request.labels?.cascade_id, reqChatB_1.request.labels?.cascade_id);
+assert.match(reqChatA_1.request.sessionId ?? "", /^-?\d+$/);
+assert.match(reqChatB_1.request.sessionId ?? "", /^-?\d+$/);
 
 const multiTurnContext = {
   ...dummyContext,
@@ -1598,9 +1604,10 @@ const reqChatB_2 = buildRequest(
   { sessionId: "chat-session-B" },
   "gemini-4-hydrogen-high",
 );
-assert.ok(reqChatA_2.request.labels?.last_execution_id);
-assert.ok(reqChatB_2.request.labels?.last_execution_id);
-assert.notEqual(reqChatA_2.request.labels?.last_execution_id, reqChatB_2.request.labels?.last_execution_id);
+assert.equal(reqChatA_2.request.labels?.cascade_id, reqChatA_1.request.labels?.cascade_id);
+assert.equal(reqChatA_2.request.labels?.trajectory_id, reqChatA_1.request.labels?.trajectory_id);
+assert.equal(reqChatA_2.request.sessionId, reqChatA_1.request.sessionId);
+assert.notEqual(reqChatA_2.request.labels?.cascade_id, reqChatB_2.request.labels?.cascade_id);
 
 const reqFlash36 = buildRequest(
   { ...model, id: "gemini-3.6-flash" } as typeof model,
@@ -1829,7 +1836,7 @@ const autoReq = buildRequest(
 );
 assert.equal(autoReq.request.toolConfig, undefined);
 
-// 6. Explicit toolChoice: "none" -> toolConfig mode NONE
+// 6. Explicit toolChoice: "none" -> toolConfig omitted in agy 1.5.28
 const noneReq = buildRequest(
   flash37Model,
   dummyToolsContext,
@@ -1837,11 +1844,9 @@ const noneReq = buildRequest(
   { toolChoice: ToolChoice.None },
   "gemini-3.7-flash-high",
 );
-assert.deepEqual(noneReq.request.toolConfig, {
-  functionCallingConfig: { mode: GeminiToolCallingMode.None },
-});
+assert.equal(noneReq.request.toolConfig, undefined);
 
-// 7. Explicit toolChoice: "any" / "required" -> toolConfig mode ANY
+// 7. Explicit toolChoice: "any" / "required" -> toolConfig omitted in agy 1.5.28
 const anyReq = buildRequest(
   flash37Model,
   dummyToolsContext,
@@ -1849,9 +1854,7 @@ const anyReq = buildRequest(
   { toolChoice: ToolChoice.Any },
   "gemini-3.7-flash-high",
 );
-assert.deepEqual(anyReq.request.toolConfig, {
-  functionCallingConfig: { mode: GeminiToolCallingMode.Any },
-});
+assert.equal(anyReq.request.toolConfig, undefined);
 
 const reqChoice = buildRequest(
   flash37Model,
@@ -1860,9 +1863,7 @@ const reqChoice = buildRequest(
   { toolChoice: ToolChoice.Required },
   "gemini-3.7-flash-high",
 );
-assert.deepEqual(reqChoice.request.toolConfig, {
-  functionCallingConfig: { mode: GeminiToolCallingMode.Any },
-});
+assert.equal(reqChoice.request.toolConfig, undefined);
 
 // 8. String literals compatibility (Pi SimpleStreamOptions)
 const stringAutoReq = buildRequest(
@@ -1881,9 +1882,7 @@ const stringNoneReq = buildRequest(
   { toolChoice: "none" },
   "gemini-3.7-flash-high",
 );
-assert.deepEqual(stringNoneReq.request.toolConfig, {
-  functionCallingConfig: { mode: GeminiToolCallingMode.None },
-});
+assert.equal(stringNoneReq.request.toolConfig, undefined);
 
 // Pi 0.86+ TranscriptContext: prompt + tools live on system messages, not context.tools.
 const transcriptToolsContext = {

@@ -5,6 +5,7 @@ import {
   extractProjectId,
   fetchAvailableModelsCatalog,
   parseApiKey,
+  recordLoadCodeAssistResult,
   resolveProjectId,
 } from "../client/client.js";
 import {
@@ -63,10 +64,7 @@ function formatReset(resetTime?: string): string {
 }
 
 function jsonHeaders(token: string): Record<string, string> {
-  return {
-    ...antigravityHeaders(token),
-    Accept: "application/json",
-  };
+  return antigravityHeaders(token);
 }
 
 const AUXILIARY_TIMEOUT_MS = 5_000;
@@ -211,18 +209,18 @@ function parseTier(value: unknown): TierInfo | undefined {
 
 async function loadCodeAssistSafe(token: string, signal?: AbortSignal) {
   try {
-    return await postJson(
+    const res = await postJson(
       "/v1internal:loadCodeAssist",
       token,
       {
         metadata: {
           ideType: "ANTIGRAVITY",
-          platform: "PLATFORM_UNSPECIFIED",
-          pluginType: "GEMINI",
         },
       },
       signal,
     );
+    recordLoadCodeAssistResult(token, res.data);
+    return res;
   } catch {
     return null;
   }

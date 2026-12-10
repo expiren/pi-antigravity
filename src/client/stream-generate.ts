@@ -2,7 +2,13 @@ import { AntigravityRequestType, AntigravityUserAgent } from "../types/enums.js"
 import { antigravityFetch } from "../utils/http.js";
 import { redactSecrets, safeError } from "../utils/security.js";
 import { antigravityRequestEnvelope, isRecord } from "../utils/util.js";
-import { antigravityHeaders, endpointCandidates, jsonOrTextError, parseApiKey } from "./client.js";
+import {
+  antigravityHeaders,
+  endpointCandidates,
+  getCachedEnabledCreditTypes,
+  jsonOrTextError,
+  parseApiKey,
+} from "./client.js";
 
 /**
  * One Cloud Code `streamGenerateContent` call.
@@ -21,7 +27,9 @@ export type StreamGenerateRequest = {
   contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>;
   systemInstruction?: { role: string; parts: Array<{ text: string }> };
   tools?: unknown[];
+  labels?: Record<string, string>;
   generationConfig?: Record<string, unknown>;
+  sessionId?: string;
 };
 
 export type StreamGenerateChunk = {
@@ -174,24 +182,53 @@ export async function streamGenerateContent(options: {
     return failure(safeError(error));
   }
 
-  const envelope = antigravityRequestEnvelope(options.model, false);
+  const isClaude = options.model.startsWith("claude-");
+  const isNonGemini =
+    isClaude ||
+    options.model.startsWith("gpt-oss-") ||
+    (!options.model.startsWith("gemini-") && !options.model.startsWith("imagen-"));
+  const step = Math.max(1, options.request.contents.length);
+  const envelope = antigravityRequestEnvelope(options.model, {
+    isClaude,
+    isNonGemini,
+    step,
+    lastStepIndex: String(Math.max(0, step - 1)),
+    requestIndex: 0,
+    sessionId: options.request.sessionId,
+  });
+  const requestPayload: StreamGenerateRequest = {
+    contents: options.request.contents,
+    ...(options.request.systemInstruction
+      ? {
+          systemInstruction: {
+            ...options.request.systemInstruction,
+            role: "user",
+          },
+        }
+      : {}),
+    ...(options.request.tools ? { tools: options.request.tools } : {}),
+    labels: options.request.labels ?? envelope.labels,
+    ...(options.request.generationConfig
+      ? { generationConfig: options.request.generationConfig }
+      : {}),
+    sessionId: envelope.sessionId,
+  };
+  const enabledCreditTypes = creds.enabledCreditTypes ?? getCachedEnabledCreditTypes(creds.token);
   const body = JSON.stringify({
     project: creds.projectId,
-    model: options.model,
-    request: options.request,
-    requestType: AntigravityRequestType.Agent,
-    userAgent: AntigravityUserAgent.Antigravity,
     requestId: envelope.requestId,
+    request: requestPayload,
+    model: options.model,
+    userAgent: AntigravityUserAgent.Antigravity,
+    requestType: AntigravityRequestType.Agent,
+    ...(enabledCreditTypes && enabledCreditTypes.length > 0 ? { enabledCreditTypes } : {}),
   });
   if (options.maxRequestBytes !== undefined && Buffer.byteLength(body) > options.maxRequestBytes) {
     return failure(
       "Serialized request exceeds the local byte budget; use a smaller file or instruction.",
     );
   }
-  const headers = {
-    ...antigravityHeaders(creds.token),
-    Accept: "text/event-stream",
-  };
+  const headers = antigravityHeaders(creds.token);
 
   let last = failure("No Antigravity endpoint available");
   for (const endpoint of endpointCandidates()) {
