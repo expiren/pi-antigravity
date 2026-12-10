@@ -58,6 +58,22 @@ export function stableProjectId(seed: string): string {
 }
 
 /**
+ * Return true when `projectId` equals one of the deterministic synthetic fallback
+ * IDs derived locally by `stableProjectId()` rather than a server-assigned project.
+ */
+export function isSyntheticProjectId(projectId: string | undefined, email?: string): boolean {
+  const trimmed = projectId?.trim();
+  if (!trimmed) return false;
+  if (trimmed === stableProjectId("antigravity-default")) return true;
+  const trimmedEmail = email?.trim();
+  if (trimmedEmail) {
+    if (trimmed === stableProjectId(trimmedEmail)) return true;
+    if (trimmed === stableProjectId(trimmedEmail.toLowerCase())) return true;
+  }
+  return false;
+}
+
+/**
  * Fallback project id when discovery fails.
  * Prefer ANTIGRAVITY_PROJECT_ID, then a stable seed (email), never process.cwd().
  */
@@ -624,10 +640,39 @@ export type LoadCodeAssistDetails = {
   enabledCreditTypes?: string[];
 };
 
+export type LoadCodeAssistReconciler = (token: string, details: LoadCodeAssistDetails) => void;
+
+const loadCodeAssistReconcilers = new Set<LoadCodeAssistReconciler>();
+
+/**
+ * Register a listener invoked whenever `loadCodeAssist` discovers a server
+ * projectId or credit metadata for an access token (used to reconcile account
+ * storage without introducing a client -> auth circular import).
+ */
+export function onLoadCodeAssistReconciled(listener: LoadCodeAssistReconciler): () => void {
+  loadCodeAssistReconcilers.add(listener);
+  return () => {
+    loadCodeAssistReconcilers.delete(listener);
+  };
+}
+
+function notifyLoadCodeAssistReconciled(token: string, details: LoadCodeAssistDetails): void {
+  if (antigravityEnv("PROJECT_ID")?.trim()) return;
+  if (!details.projectId && !details.enabledCreditTypes?.length) return;
+  for (const listener of loadCodeAssistReconcilers) {
+    try {
+      listener(token, details);
+    } catch {
+      // Never fail discovery callers if an external reconciler throws.
+    }
+  }
+}
+
 function cacheLoadCodeAssistEntry(
   token: string,
   entry: Omit<LoadCodeAssistCacheEntry, "expiresAt">,
 ): void {
+  if (!entry.projectId && !entry.enabledCreditTypes?.length) return;
   projectCache.set(token, {
     ...entry,
     expiresAt: Date.now() + PROJECT_CACHE_TTL_MS,
@@ -645,18 +690,30 @@ export function recordLoadCodeAssistResult(token: string, data: unknown): LoadCo
   const projectId = extractProjectId(data);
   const enabledCreditTypes = extractEnabledCreditTypes(data);
   const existing = projectCache.get(token);
-  cacheLoadCodeAssistEntry(token, {
+  const merged: LoadCodeAssistDetails = {
     projectId: projectId ?? existing?.projectId,
-    enabledCreditTypes,
-  });
-  return { projectId: projectId ?? existing?.projectId, enabledCreditTypes };
+    enabledCreditTypes: enabledCreditTypes ?? existing?.enabledCreditTypes,
+  };
+  cacheLoadCodeAssistEntry(token, merged);
+  if (projectId || enabledCreditTypes?.length) {
+    notifyLoadCodeAssistReconciled(token, merged);
+  }
+  return merged;
+}
+
+/** Return cached `loadCodeAssist` details for an access token if known and unexpired. */
+export function getCachedLoadCodeAssistDetails(token: string): LoadCodeAssistDetails | undefined {
+  const cached = projectCache.get(token);
+  if (!cached || cached.expiresAt <= Date.now()) return undefined;
+  return {
+    projectId: cached.projectId,
+    enabledCreditTypes: cached.enabledCreditTypes,
+  };
 }
 
 /** Return cached `enabledCreditTypes` for an access token if known and unexpired. */
 export function getCachedEnabledCreditTypes(token: string): string[] | undefined {
-  const cached = projectCache.get(token);
-  if (!cached || cached.expiresAt <= Date.now()) return undefined;
-  return cached.enabledCreditTypes;
+  return getCachedLoadCodeAssistDetails(token)?.enabledCreditTypes;
 }
 
 async function loadCodeAssistUncached(token: string): Promise<LoadCodeAssistDetails> {
@@ -697,14 +754,17 @@ export async function loadCodeAssistDetails(token: string): Promise<LoadCodeAssi
     // Refresh LRU order: delete and re-insert so newest is at the end.
     projectCache.delete(token);
     projectCache.set(token, cached);
-    return {
+    const details: LoadCodeAssistDetails = {
       projectId: cached.projectId,
       enabledCreditTypes: cached.enabledCreditTypes,
     };
+    notifyLoadCodeAssistReconciled(token, details);
+    return details;
   }
 
   const details = await loadCodeAssistUncached(token);
   cacheLoadCodeAssistEntry(token, details);
+  notifyLoadCodeAssistReconciled(token, details);
   return details;
 }
 
@@ -723,9 +783,12 @@ export function resolveProjectId(opts: {
   email?: string;
   warmedProject?: string | null;
 }): string {
+  const envOverride = antigravityEnv("PROJECT_ID")?.trim();
+  if (envOverride) return envOverride;
+  const cached = opts.token ? getCachedLoadCodeAssistDetails(opts.token) : undefined;
   return (
-    antigravityEnv("PROJECT_ID")?.trim() ||
     opts.warmedProject ||
+    cached?.projectId ||
     opts.credentialProjectId ||
     defaultProjectId(opts.email || "antigravity-default")
   );

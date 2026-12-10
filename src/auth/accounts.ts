@@ -3,9 +3,17 @@ import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 import type { OAuthCredentials } from "@earendil-works/pi-ai";
-import { defaultProjectId } from "../client/client.js";
+import {
+	defaultProjectId,
+	getCachedLoadCodeAssistDetails,
+	isSyntheticProjectId,
+	loadCodeAssistDetails,
+	onLoadCodeAssistReconciled,
+	type LoadCodeAssistDetails,
+} from "../client/client.js";
 import { loadAntigravitySettings, updateAntigravitySettings } from "../settings.js";
 import type { AntigravityApiKey, AntigravityOAuthCredentials } from "../types/types.js";
+import { antigravityEnv } from "../utils/util.js";
 import { getApiKey, refreshAntigravityToken } from "./oauth.js";
 
 const AUTH_FILE = "auth.json";
@@ -124,17 +132,79 @@ function accountIdFor(credentials: OAuthCredentials): string {
 	return `account-${createHash("sha256").update(credentials.refresh).digest("hex").slice(0, 16)}`;
 }
 
+function cacheKey(accountId: string): string {
+	return `${agentDir()}\0${accountId}`;
+}
+
+type SessionAccountDetails = {
+	token?: string;
+	projectId?: string;
+	enabledCreditTypes?: string[];
+};
+
+const sessionAccountCache = new Map<string, SessionAccountDetails>();
+const sessionBootstrapped = new Set<string>();
+const inFlightBootstraps = new Map<string, Promise<string | undefined>>();
+
+export function clearAccountSessionCache(): void {
+	sessionAccountCache.clear();
+	sessionBootstrapped.clear();
+	inFlightBootstraps.clear();
+}
+
+function sanitizeStoredProjectId(projectId: string | undefined, email?: string): string | undefined {
+	const trimmed = projectId?.trim();
+	if (!trimmed) return undefined;
+	if (isSyntheticProjectId(trimmed, email)) return undefined;
+	return trimmed;
+}
+
+function sanitizeCreditTypes(credits: unknown): string[] | undefined {
+	if (!Array.isArray(credits)) return undefined;
+	const filtered = credits.filter(
+		(item): item is string => typeof item === "string" && item.trim().length > 0,
+	);
+	return filtered.length > 0 ? filtered : undefined;
+}
+
+function sameStringArray(
+	a: readonly string[] | undefined,
+	b: readonly string[] | undefined,
+): boolean {
+	if (!a && !b) return true;
+	if (!a || !b || a.length !== b.length) return false;
+	return a.every((value, idx) => value === b[idx]);
+}
+
 function accountFromCredentials(
 	credentials: AntigravityOAuthCredentials,
 	existing?: StoredAccount,
 ): StoredAccount {
 	const now = Date.now();
-	return {
+	const email = credentials.email ?? existing?.email;
+	const nextProject =
+		sanitizeStoredProjectId(credentials.projectId, email) ??
+		sanitizeStoredProjectId(existing?.projectId, email);
+	const nextCredits =
+		sanitizeCreditTypes(credentials.enabledCreditTypes) ??
+		sanitizeCreditTypes(existing?.enabledCreditTypes);
+	const result: StoredAccount = {
 		...credentials,
 		accountId: existing?.accountId || accountIdFor(credentials),
 		addedAt: existing?.addedAt || now,
 		lastUsedAt: now,
 	};
+	if (nextProject) {
+		result.projectId = nextProject;
+	} else {
+		delete result.projectId;
+	}
+	if (nextCredits) {
+		result.enabledCreditTypes = nextCredits;
+	} else {
+		delete result.enabledCreditTypes;
+	}
+	return result;
 }
 
 function sortedAccounts(store: AccountsFile): StoredAccount[] {
@@ -185,18 +255,24 @@ function readAuthFile(): Record<string, unknown> {
 export function writeActiveCredential(account: StoredAccount | undefined): void {
 	const auth = readAuthFile();
 	if (account) {
+		const realProject = sanitizeStoredProjectId(account.projectId, account.email);
 		auth.antigravity = {
 			type: "oauth",
 			email: account.email,
 			access: account.access,
 			refresh: account.refresh,
 			expires: account.expires,
-			projectId: account.projectId,
+			...(realProject ? { projectId: realProject } : {}),
 		};
 	} else {
 		delete auth.antigravity;
 	}
 	writePrivateJson(authPath(), auth);
+}
+
+function hasStoredAntigravityAuth(): boolean {
+	const current = readJsonObject(authPath())?.antigravity;
+	return Boolean(current && typeof current === "object");
 }
 
 function currentAuthCredentials(): AntigravityOAuthCredentials | undefined {
@@ -281,16 +357,162 @@ export async function getAccountApiKey(accountId: string): Promise<AntigravityAp
 
 export function apiKeyFor(account: StoredAccount): AntigravityApiKey {
 	const email = account.email?.trim();
-	const enabledCreditTypes = Array.isArray(account.enabledCreditTypes)
-		? account.enabledCreditTypes.filter(
-				(item): item is string => typeof item === "string" && item.trim().length > 0,
-			)
-		: undefined;
+	const envProject = antigravityEnv("PROJECT_ID")?.trim();
+	const tokenCached = account.access ? getCachedLoadCodeAssistDetails(account.access) : undefined;
+	const sessionEntry = sessionAccountCache.get(cacheKey(account.accountId));
+	const storedProject = sanitizeStoredProjectId(account.projectId, email);
+	const resolvedRealProject =
+		envProject || tokenCached?.projectId || sessionEntry?.projectId || storedProject;
+	const enabledCreditTypes =
+		sanitizeCreditTypes(tokenCached?.enabledCreditTypes) ??
+		sanitizeCreditTypes(sessionEntry?.enabledCreditTypes) ??
+		sanitizeCreditTypes(account.enabledCreditTypes);
 	return {
 		token: account.access,
-		projectId: account.projectId || defaultProjectId(email || "antigravity-default"),
+		projectId: resolvedRealProject || defaultProjectId(email || "antigravity-default"),
+		...(resolvedRealProject ? {} : { projectIdIsFallback: true }),
 		...(enabledCreditTypes && enabledCreditTypes.length > 0 ? { enabledCreditTypes } : {}),
 	};
+}
+
+function cacheAccountSessionDetails(
+	account: StoredAccount,
+	details: LoadCodeAssistDetails,
+): string | undefined {
+	const key = cacheKey(account.accountId);
+	const prev = sessionAccountCache.get(key);
+	const serverProject = sanitizeStoredProjectId(details.projectId, account.email);
+	const nextProject = serverProject ?? prev?.projectId;
+	const nextCredits = sanitizeCreditTypes(details.enabledCreditTypes) ?? prev?.enabledCreditTypes;
+	if (nextProject || nextCredits) {
+		sessionAccountCache.set(key, {
+			token: account.access,
+			projectId: nextProject,
+			enabledCreditTypes: nextCredits,
+		});
+	}
+	return serverProject;
+}
+
+function reconcileLoadedAccountDetails(token: string, details: LoadCodeAssistDetails): void {
+	if (antigravityEnv("PROJECT_ID")?.trim()) return;
+	let store: AccountsFile;
+	try {
+		store = loadAccountStore();
+	} catch {
+		return;
+	}
+	let dirty = false;
+	let activeUpdated: StoredAccount | undefined;
+	for (const account of Object.values(store.accounts)) {
+		if (account.access !== token) continue;
+		const serverProject = cacheAccountSessionDetails(account, details);
+		const storedProject = sanitizeStoredProjectId(account.projectId, account.email);
+		const nextProject = serverProject ?? storedProject;
+		const nextCredits =
+			sanitizeCreditTypes(details.enabledCreditTypes) ??
+			sanitizeCreditTypes(account.enabledCreditTypes);
+		const projectChanged =
+			nextProject !== account.projectId ||
+			(account.projectId !== undefined && nextProject === undefined);
+		const creditsChanged = !sameStringArray(account.enabledCreditTypes, nextCredits);
+		if (!projectChanged && !creditsChanged) continue;
+		const updated: StoredAccount = { ...account };
+		if (nextProject) updated.projectId = nextProject;
+		else delete updated.projectId;
+		if (nextCredits) updated.enabledCreditTypes = nextCredits;
+		else delete updated.enabledCreditTypes;
+		store.accounts[account.accountId] = updated;
+		dirty = true;
+		if (store.activeAccountId === account.accountId) activeUpdated = updated;
+	}
+	if (!dirty) return;
+	saveAccountStore(store);
+	if (activeUpdated && hasStoredAntigravityAuth()) {
+		writeActiveCredential(activeUpdated);
+	}
+}
+
+onLoadCodeAssistReconciled(reconcileLoadedAccountDetails);
+
+/**
+ * Bootstrap server `cloudaicompanionProject` and credit metadata once per account
+ * per session, persisting changes when `loadCodeAssist` returns a real project id.
+ */
+export async function bootstrapAccountProject(accountId?: string): Promise<string | undefined> {
+	const envOverride = antigravityEnv("PROJECT_ID")?.trim();
+	if (envOverride) return envOverride;
+	let store: AccountsFile;
+	try {
+		store = loadAccountStore();
+		if (!Object.keys(store.accounts).length && currentAuthCredentials()) {
+			syncCurrentAuth();
+			store = loadAccountStore();
+		}
+	} catch {
+		return undefined;
+	}
+	const target = accountId
+		? store.accounts[accountId]
+		: (store.activeAccountId ? store.accounts[store.activeAccountId] : undefined) ??
+			sortedAccounts(store)[0];
+	if (!target) return undefined;
+
+	const acctKey = cacheKey(target.accountId);
+	const bootKey = `${acctKey}\0${target.access}`;
+	const existingSession = sessionAccountCache.get(acctKey);
+	if (sessionBootstrapped.has(bootKey)) {
+		return existingSession?.projectId ?? sanitizeStoredProjectId(target.projectId, target.email);
+	}
+
+	const pending = inFlightBootstraps.get(acctKey);
+	if (pending) return pending;
+
+	const execute = async (): Promise<string | undefined> => {
+		try {
+			const fresh = await ensureFresh(target);
+			if (fresh !== target) {
+				updateRememberedAccount(target, fresh);
+				if (loadAccountStore().activeAccountId === target.accountId && hasStoredAntigravityAuth()) {
+					writeActiveCredential(fresh);
+				}
+				const refreshedProject = sanitizeStoredProjectId(fresh.projectId, fresh.email);
+				cacheAccountSessionDetails(fresh, {
+					projectId: refreshedProject,
+					enabledCreditTypes: fresh.enabledCreditTypes,
+				});
+				sessionBootstrapped.add(bootKey);
+				sessionBootstrapped.add(`${acctKey}\0${fresh.access}`);
+				return refreshedProject;
+			}
+			const assist = await loadCodeAssistDetails(target.access);
+			sessionBootstrapped.add(bootKey);
+			return (
+				sanitizeStoredProjectId(assist.projectId, target.email) ??
+				sanitizeStoredProjectId(target.projectId, target.email)
+			);
+		} catch {
+			return sanitizeStoredProjectId(target.projectId, target.email);
+		}
+	};
+	const run = execute().finally(() => {
+		if (inFlightBootstraps.get(acctKey) === run) {
+			inFlightBootstraps.delete(acctKey);
+		}
+	});
+	inFlightBootstraps.set(acctKey, run);
+	return run;
+}
+
+/** Reconcile the active account's `projectId` at session startup when unset by env. */
+export async function bootstrapSessionProjects(): Promise<void> {
+	await bootstrapAccountProject();
+}
+
+/** Await any in-flight startup bootstrap so turn 1 uses the reconciled project id. */
+export async function waitForPendingBootstrap(): Promise<void> {
+	if (inFlightBootstraps.size === 0) return;
+	await Promise.allSettled([...inFlightBootstraps.values()]);
 }
 
 export async function getActiveApiKey(): Promise<AntigravityApiKey> {

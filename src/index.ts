@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 // OmO's bundled compat module may omit this registrar; a named import breaks extension load.
 import * as piAiCompat from "@earendil-works/pi-ai/compat";
 import {
+	bootstrapSessionProjects,
 	getApiKey,
 	loginAntigravity,
 	refreshAntigravityToken,
@@ -93,6 +94,7 @@ export default function(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		registryLookup = (provider, id) => ctx.modelRegistry.find(provider, id);
+		void bootstrapSessionProjects().catch(() => {});
 	});
 	pi.on("session_shutdown", () => {
 		registryLookup = undefined;

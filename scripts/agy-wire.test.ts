@@ -1,5 +1,15 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
+import {
+  bootstrapSessionProjects,
+  clearAccountSessionCache,
+  getActiveApiKey,
+  loadAccountStore,
+} from "../src/auth/accounts.js";
+import { _setOAuthFetch, getApiKey, refreshAntigravityToken } from "../src/auth/oauth.js";
 import {
   _setAgyTransport,
   AGY_CLI_CHANGE_LIST,
@@ -10,6 +20,8 @@ import {
   fetchAvailableModelsCatalog,
   loadCodeAssistDetails,
   parseApiKey,
+  resolveProjectId,
+  stableProjectId,
   streamGenerateContent,
 } from "../src/client/index.js";
 import { getModelEnum } from "../src/models/models.js";
@@ -325,5 +337,355 @@ describe("agy 1.5.28 wire alignment", () => {
       token: "t",
       projectId: "p",
     });
+  });
+});
+
+describe("projectId reconciliation and persistence", () => {
+  const prevDir = process.env.PI_CODING_AGENT_DIR;
+  const prevProjectId = process.env.ANTIGRAVITY_PROJECT_ID;
+  const prevNoAgyProjectId = process.env.NOAGY_PROJECT_ID;
+  const prevBaseUrl = process.env.ANTIGRAVITY_BASE_URL;
+  const tempDirs: string[] = [];
+
+  function makeIsolatedStoreDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), "pi-antigravity-project-reconcile-"));
+    tempDirs.push(dir);
+    process.env.PI_CODING_AGENT_DIR = dir;
+    process.env.ANTIGRAVITY_BASE_URL = "https://daily-cloudcode-pa.googleapis.com";
+    delete process.env.ANTIGRAVITY_PROJECT_ID;
+    delete process.env.NOAGY_PROJECT_ID;
+    return dir;
+  }
+
+  afterEach(() => {
+    _setAgyTransport(undefined);
+    _setOAuthFetch((...args) => globalThis.fetch(...args));
+    clearProjectCache();
+    clearAccountSessionCache();
+    clearSessionTrajectoryMap();
+    if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevDir;
+    if (prevProjectId === undefined) delete process.env.ANTIGRAVITY_PROJECT_ID;
+    else process.env.ANTIGRAVITY_PROJECT_ID = prevProjectId;
+    if (prevNoAgyProjectId === undefined) delete process.env.NOAGY_PROJECT_ID;
+    else process.env.NOAGY_PROJECT_ID = prevNoAgyProjectId;
+    if (prevBaseUrl === undefined) delete process.env.ANTIGRAVITY_BASE_URL;
+    else process.env.ANTIGRAVITY_BASE_URL = prevBaseUrl;
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("reconciles stale stored projectId on session bootstrap, persists it, and caches for the session", async () => {
+    const dir = makeIsolatedStoreDir();
+    writeFileSync(
+      join(dir, "pi-antigravity.json"),
+      JSON.stringify({
+        version: 1,
+        activeAccountId: "user@example.com",
+        accounts: {
+          "user@example.com": {
+            accountId: "user@example.com",
+            email: "user@example.com",
+            access: "tok-stale",
+            refresh: "ref-1",
+            expires: Date.now() + 3_600_000,
+            projectId: "parabolic-triumph-ghh41",
+            addedAt: 1000,
+            lastUsedAt: 2000,
+          },
+        },
+      }),
+    );
+    writeFileSync(
+      join(dir, "auth.json"),
+      JSON.stringify({
+        antigravity: {
+          type: "oauth",
+          email: "user@example.com",
+          access: "tok-stale",
+          refresh: "ref-1",
+          expires: Date.now() + 3_600_000,
+          projectId: "parabolic-triumph-ghh41",
+        },
+      }),
+    );
+
+    let loadCodeAssistCalls = 0;
+    const streamProjects: unknown[] = [];
+    _setAgyTransport(async (url, init) => {
+      if (url.endsWith(":loadCodeAssist")) {
+        loadCodeAssistCalls++;
+        return Response.json({
+          cloudaicompanionProject: "aicode-consumers",
+          paidTier: {
+            id: "g1-pro-tier",
+            availableCredits: [{ creditType: "GOOGLE_ONE_AI" }],
+          },
+        });
+      }
+      if (url.includes(":streamGenerateContent")) {
+        const parsed = JSON.parse(String(init?.body)) as { project?: unknown };
+        streamProjects.push(parsed.project);
+        return new Response(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [{ content: { parts: [{ text: "OK" }] }, finishReason: "STOP" }],
+            },
+          })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await bootstrapSessionProjects();
+    // Repeated session bootstraps reuse cached account details instead of repeating loadCodeAssist.
+    await bootstrapSessionProjects();
+    expect(loadCodeAssistCalls).toBe(1);
+
+    const persistedStore = JSON.parse(readFileSync(join(dir, "pi-antigravity.json"), "utf8")) as {
+      accounts: Record<string, { projectId?: string; enabledCreditTypes?: string[] }>;
+    };
+    expect(persistedStore.accounts["user@example.com"]?.projectId).toBe("aicode-consumers");
+    expect(persistedStore.accounts["user@example.com"]?.enabledCreditTypes).toEqual([
+      "GOOGLE_ONE_AI",
+    ]);
+
+    const persistedAuth = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")) as {
+      antigravity?: { projectId?: string };
+    };
+    expect(persistedAuth.antigravity?.projectId).toBe("aicode-consumers");
+
+    const apiKey = await getActiveApiKey();
+    expect(apiKey.projectId).toBe("aicode-consumers");
+    expect(apiKey.projectIdIsFallback).toBeUndefined();
+    expect(apiKey.enabledCreditTypes).toEqual(["GOOGLE_ONE_AI"]);
+
+    await streamAntigravity(
+      testModel,
+      { messages: [{ role: "user", content: "Reply OK.", timestamp: Date.now() }] },
+      { apiKey: JSON.stringify(apiKey), reasoning: "low" },
+    ).result();
+    expect(streamProjects).toEqual(["aicode-consumers"]);
+    expect(loadCodeAssistCalls).toBe(1);
+  });
+
+  it("reconciles stale stored projectId from legacy antigravity-accounts.json on token refresh", async () => {
+    const dir = makeIsolatedStoreDir();
+    writeFileSync(
+      join(dir, "antigravity-accounts.json"),
+      JSON.stringify({
+        version: 1,
+        activeAccountId: "legacy@example.com",
+        accounts: {
+          "legacy@example.com": {
+            accountId: "legacy@example.com",
+            email: "legacy@example.com",
+            access: "expired-access",
+            refresh: "ref-legacy",
+            expires: 0,
+            projectId: "parabolic-triumph-ghh41",
+            addedAt: 1000,
+            lastUsedAt: 2000,
+          },
+        },
+      }),
+    );
+
+    _setOAuthFetch(async () =>
+      Response.json({
+        access_token: "fresh-access",
+        expires_in: 3600,
+      }),
+    );
+    _setAgyTransport(async (url) => {
+      if (url.endsWith(":loadCodeAssist")) {
+        return Response.json({
+          cloudaicompanionProject: "aicode-consumers",
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const apiKey = await getActiveApiKey();
+    expect(apiKey.token).toBe("fresh-access");
+    expect(apiKey.projectId).toBe("aicode-consumers");
+
+    const store = loadAccountStore();
+    expect(store.accounts["legacy@example.com"]?.projectId).toBe("aicode-consumers");
+    const disk = JSON.parse(readFileSync(join(dir, "pi-antigravity.json"), "utf8")) as {
+      accounts: Record<string, { projectId?: string }>;
+    };
+    expect(disk.accounts["legacy@example.com"]?.projectId).toBe("aicode-consumers");
+  });
+
+  it("honors explicit ANTIGRAVITY_PROJECT_ID override over stored and discovered projects", async () => {
+    const dir = makeIsolatedStoreDir();
+    process.env.ANTIGRAVITY_PROJECT_ID = "explicit-env-project";
+    writeFileSync(
+      join(dir, "pi-antigravity.json"),
+      JSON.stringify({
+        version: 1,
+        activeAccountId: "env@example.com",
+        accounts: {
+          "env@example.com": {
+            accountId: "env@example.com",
+            email: "env@example.com",
+            access: "tok-env",
+            refresh: "ref-env",
+            expires: Date.now() + 3_600_000,
+            projectId: "parabolic-triumph-ghh41",
+            addedAt: 1000,
+            lastUsedAt: 2000,
+          },
+        },
+      }),
+    );
+
+    let loadCodeAssistCalls = 0;
+    _setAgyTransport(async (url) => {
+      if (url.endsWith(":loadCodeAssist")) {
+        loadCodeAssistCalls++;
+        return Response.json({ cloudaicompanionProject: "aicode-consumers" });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await bootstrapSessionProjects();
+    expect(loadCodeAssistCalls).toBe(0);
+
+    // Even direct loadCodeAssistDetails does not mutate stored projectId while override is set.
+    await loadCodeAssistDetails("tok-env");
+    const store = loadAccountStore();
+    expect(store.accounts["env@example.com"]?.projectId).toBe("parabolic-triumph-ghh41");
+
+    const apiKey = await getActiveApiKey();
+    expect(apiKey.projectId).toBe("explicit-env-project");
+    expect(
+      resolveProjectId({
+        token: "tok-env",
+        warmedProject: "aicode-consumers",
+        credentialProjectId: "parabolic-triumph-ghh41",
+      }),
+    ).toBe("explicit-env-project");
+  });
+
+  it("never persists synthetic fallback projectIds on transient loadCodeAssist errors, and reconciles once recovered", async () => {
+    const dir = makeIsolatedStoreDir();
+    const syntheticId = stableProjectId("transient@example.com");
+    writeFileSync(
+      join(dir, "pi-antigravity.json"),
+      JSON.stringify({
+        version: 1,
+        activeAccountId: "transient@example.com",
+        accounts: {
+          "transient@example.com": {
+            accountId: "transient@example.com",
+            email: "transient@example.com",
+            access: "expired-transient",
+            refresh: "ref-transient",
+            expires: 0,
+            projectId: syntheticId,
+            addedAt: 1000,
+            lastUsedAt: 2000,
+          },
+        },
+      }),
+    );
+    writeFileSync(
+      join(dir, "auth.json"),
+      JSON.stringify({
+        antigravity: {
+          type: "oauth",
+          email: "transient@example.com",
+          access: "expired-transient",
+          refresh: "ref-transient",
+          expires: 0,
+          projectId: syntheticId,
+        },
+      }),
+    );
+
+    _setOAuthFetch(async () =>
+      Response.json({
+        access_token: "recovered-token",
+        expires_in: 3600,
+      }),
+    );
+    let failLoadCodeAssist = true;
+    const sentProjects: unknown[] = [];
+    _setAgyTransport(async (url, init) => {
+      if (url.endsWith(":loadCodeAssist")) {
+        if (failLoadCodeAssist) {
+          return new Response("upstream unavailable", { status: 503 });
+        }
+        return Response.json({ cloudaicompanionProject: "aicode-consumers" });
+      }
+      if (url.includes(":streamGenerateContent")) {
+        sentProjects.push((JSON.parse(String(init?.body)) as { project?: unknown }).project);
+        return new Response(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [{ content: { parts: [{ text: "OK" }] }, finishReason: "STOP" }],
+            },
+          })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const refreshed = await refreshAntigravityToken({
+      access: "expired-transient",
+      refresh: "ref-transient",
+      expires: 0,
+      email: "transient@example.com",
+      projectId: syntheticId,
+    } as Parameters<typeof refreshAntigravityToken>[0]);
+    expect(refreshed.projectId).toBeUndefined();
+
+    // Even getApiKey still provides a deterministic in-memory fallback project without persisting it.
+    const serializedKey = JSON.parse(getApiKey(refreshed)) as { projectId?: string };
+    expect(serializedKey.projectId).toBe(syntheticId);
+
+    const apiKey = await getActiveApiKey();
+    expect(apiKey.projectId).toBe(syntheticId);
+    expect(apiKey.projectIdIsFallback).toBe(true);
+
+    const storeAfterTransient = JSON.parse(
+      readFileSync(join(dir, "pi-antigravity.json"), "utf8"),
+    ) as {
+      accounts: Record<string, { projectId?: string }>;
+    };
+    expect(storeAfterTransient.accounts["transient@example.com"]?.projectId).toBeUndefined();
+    const authAfterTransient = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")) as {
+      antigravity?: { projectId?: string };
+    };
+    expect(authAfterTransient.antigravity?.projectId).toBeUndefined();
+
+    // Once loadCodeAssist recovers, the fallback flag triggers server discovery on stream start.
+    failLoadCodeAssist = false;
+    await streamAntigravity(
+      testModel,
+      { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+      {
+        credentialSource: {
+          current: async () => await getActiveApiKey(),
+          rotate: async () => undefined,
+        },
+        reasoning: "low",
+      },
+    ).result();
+
+    expect(sentProjects).toEqual(["aicode-consumers"]);
+    const storeAfterRecovery = JSON.parse(
+      readFileSync(join(dir, "pi-antigravity.json"), "utf8"),
+    ) as {
+      accounts: Record<string, { projectId?: string }>;
+    };
+    expect(storeAfterRecovery.accounts["transient@example.com"]?.projectId).toBe(
+      "aicode-consumers",
+    );
   });
 });

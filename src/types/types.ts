@@ -19,6 +19,7 @@ export type AntigravityOAuthCredentials = OAuthCredentials & {
 export type AntigravityApiKey = {
   token: string;
   projectId: string;
+  projectIdIsFallback?: boolean;
   enabledCreditTypes?: string[];
 };
 

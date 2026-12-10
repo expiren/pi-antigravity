@@ -14,6 +14,9 @@ export {
 export type { OAuthCredentials, OAuthLoginCallbacks } from "./oauth.js";
 export {
   activateAccount,
+  bootstrapAccountProject,
+  bootstrapSessionProjects,
+  clearAccountSessionCache,
   failoverToNextAccount,
   getActiveApiKey,
   listAccounts,
@@ -21,6 +24,7 @@ export {
   rememberAccount,
   removeAccount,
   updateRememberedAccount,
+  waitForPendingBootstrap,
 } from "./accounts.js";
 export type { AccountAccess, AccountSummary, StoredAccount } from "./accounts.js";
 export {

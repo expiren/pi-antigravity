@@ -1,7 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
-import { defaultProjectId, loadCodeAssistDetails } from "../client/client.js";
+import {
+  defaultProjectId,
+  getCachedLoadCodeAssistDetails,
+  isSyntheticProjectId,
+  loadCodeAssistDetails,
+} from "../client/client.js";
 import { escapeHtml, antigravityEnv } from "../utils/util.js";
 import { resolveCallbackHost, redactSecrets } from "../utils/security.js";
 import type { AntigravityOAuthCredentials, CallbackServer } from "../types/types.js";
@@ -389,11 +394,15 @@ export async function loginAntigravity(
       getUserEmail(tokenData.access_token),
       loadCodeAssistDetails(tokenData.access_token),
     ]);
+    const projectId =
+      assist.projectId && !isSyntheticProjectId(assist.projectId, email)
+        ? assist.projectId
+        : undefined;
     return {
       refresh: tokenData.refresh_token,
       access: tokenData.access_token,
       expires: Date.now() + tokenData.expires_in * 1000 - 5 * 60 * 1000,
-      projectId: assist.projectId || defaultProjectId(email || "antigravity-default"),
+      ...(projectId ? { projectId } : {}),
       email,
       ...(assist.enabledCreditTypes ? { enabledCreditTypes: assist.enabledCreditTypes } : {}),
     };
@@ -525,18 +534,29 @@ export async function refreshAntigravityToken(
       };
       const existingProjectId = credentialProjectId(credentials);
       const existingCredits = credentialEnabledCreditTypes(credentials);
-      const assist = existingProjectId ? undefined : await loadCodeAssistDetails(data.access_token);
       const email = credentialEmail(credentials);
+      const explicitEnvProject = antigravityEnv("PROJECT_ID")?.trim();
+      const assist = explicitEnvProject
+        ? undefined
+        : await loadCodeAssistDetails(data.access_token);
+      const serverProject =
+        assist?.projectId && !isSyntheticProjectId(assist.projectId, email)
+          ? assist.projectId
+          : undefined;
+      const keptExistingProject =
+        existingProjectId && !isSyntheticProjectId(existingProjectId, email)
+          ? existingProjectId
+          : undefined;
+      const nextProjectId = serverProject ?? keptExistingProject;
       const enabledCreditTypes = assist?.enabledCreditTypes ?? existingCredits;
+      const { projectId: _droppedProjectId, ...restCredentials } =
+        credentials as AntigravityOAuthCredentials;
       return {
-        ...credentials,
+        ...restCredentials,
         refresh: data.refresh_token || credentials.refresh,
         access: data.access_token,
         expires: Date.now() + data.expires_in * 1000 - 5 * 60 * 1000,
-        projectId:
-          existingProjectId ||
-          assist?.projectId ||
-          defaultProjectId(email || "antigravity-default"),
+        ...(nextProjectId ? { projectId: nextProjectId } : {}),
         ...(enabledCreditTypes && enabledCreditTypes.length > 0 ? { enabledCreditTypes } : {}),
       };
     } catch (err) {
@@ -561,10 +581,21 @@ export async function refreshAntigravityToken(
 
 export function getApiKey(credentials: OAuthCredentials): string {
   const email = credentialEmail(credentials);
-  const enabledCreditTypes = credentialEnabledCreditTypes(credentials);
+  const envProject = antigravityEnv("PROJECT_ID")?.trim();
+  const cached = getCachedLoadCodeAssistDetails(credentials.access);
+  const storedProject = credentialProjectId(credentials);
+  const realStored =
+    storedProject && !isSyntheticProjectId(storedProject, email) ? storedProject : undefined;
+  const projectId =
+    envProject ||
+    cached?.projectId ||
+    realStored ||
+    defaultProjectId(email || "antigravity-default");
+  const enabledCreditTypes =
+    credentialEnabledCreditTypes(credentials) ?? cached?.enabledCreditTypes;
   return JSON.stringify({
     token: credentials.access,
-    projectId: credentialProjectId(credentials) || defaultProjectId(email || "antigravity-default"),
+    projectId,
     ...(enabledCreditTypes && enabledCreditTypes.length > 0 ? { enabledCreditTypes } : {}),
   });
 }

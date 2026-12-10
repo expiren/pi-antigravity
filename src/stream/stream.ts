@@ -15,6 +15,7 @@ import {
 	type ToolCall,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { waitForPendingBootstrap } from "../auth/accounts.js";
 import {
 	AgyResponseHeaderTimeoutError,
 	AgyResponseIdleTimeoutError,
@@ -25,10 +26,12 @@ import {
 	fetchAvailableRuntimeModel,
 	formatRequestDiagnostics,
 	getCachedEnabledCreditTypes,
+	isSyntheticProjectId,
 	jsonOrTextError,
 	loadCodeAssistDetails,
 	parseApiKey,
 	resolveProjectId,
+	type LoadCodeAssistDetails,
 } from "../client/client.js";
 import {
 	getCurrentEndpoint,
@@ -1831,6 +1834,16 @@ export async function streamResponse(
 	}
 }
 
+async function discoverAssistIfFallback(
+	creds: AntigravityApiKey,
+): Promise<LoadCodeAssistDetails | null> {
+	if (antigravityEnv("PROJECT_ID")?.trim()) return null;
+	if (creds.projectId && !creds.projectIdIsFallback && !isSyntheticProjectId(creds.projectId)) {
+		return null;
+	}
+	return loadCodeAssistDetails(creds.token);
+}
+
 export function streamAntigravity(
 	model: Model<Api>,
 	context: Context | TranscriptContext,
@@ -1851,6 +1864,7 @@ export function streamAntigravity(
 				antigravityEnv("RUNTIME_MODEL")?.trim() || getAntigravityRequestModelId(model.id, effort);
 			credentialSource =
 				opts.credentialSource?.forRequest?.(baseRuntimeModel) ?? opts.credentialSource;
+			if (!opts.apiKey) await waitForPendingBootstrap();
 			let creds: AntigravityApiKey;
 			if (credentialSource?.prepare) {
 				// Host-provided active auth must not bypass the model-aware account pool.
@@ -1863,8 +1877,8 @@ export function streamAntigravity(
 				creds = parseApiKey(undefined);
 			}
 			const triedAccessTokens = new Set<string>([creds.token]);
-			// Skip loadCodeAssist roundtrip when credentials already carry a projectId.
-			const warmedAssist = creds.projectId ? null : await loadCodeAssistDetails(creds.token);
+			// Skip loadCodeAssist roundtrip when credentials already carry a non-synthetic projectId.
+			const warmedAssist = await discoverAssistIfFallback(creds);
 			let projectId = resolveProjectId({
 				token: creds.token,
 				warmedProject: warmedAssist?.projectId ?? null,
@@ -2136,7 +2150,7 @@ export function streamAntigravity(
 					triedAccessTokens.add(next.token);
 					creds = next;
 					requestHeaders = antigravityHeaders(creds.token);
-					const switchedAssist = creds.projectId ? null : await loadCodeAssistDetails(creds.token);
+					const switchedAssist = await discoverAssistIfFallback(creds);
 					projectId = resolveProjectId({
 						token: creds.token,
 						warmedProject: switchedAssist?.projectId ?? null,
