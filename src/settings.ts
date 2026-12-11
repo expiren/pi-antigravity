@@ -55,12 +55,39 @@ function writeSettings(path: string, settings: Settings): void {
   }
 }
 
+function sanitizeRoutingFields(settings: Settings): Settings {
+  const hasRouting = settings.accountRouting !== undefined;
+  const hasOverrides = settings.accountRoutingOverrides !== undefined;
+  if (!hasRouting && !hasOverrides) return settings;
+
+  const next = { ...settings };
+  if (hasRouting) {
+    const parsedGlobal = parseAccountRoutingMode(next.accountRouting);
+    if (parsedGlobal) {
+      next.accountRouting = parsedGlobal;
+    } else {
+      delete next.accountRouting;
+    }
+  }
+  if (hasOverrides) {
+    const parsedOverrides = parseAccountRoutingOverrides(next.accountRoutingOverrides);
+    if (Object.keys(parsedOverrides).length > 0) {
+      next.accountRoutingOverrides = parsedOverrides;
+    } else {
+      delete next.accountRoutingOverrides;
+    }
+  }
+  return next;
+}
+
 /** One private store for account credentials and tool preferences. */
 export function loadAntigravitySettings(): Settings {
   const path = join(agentDir(), SETTINGS_FILE);
   const settings = readSettings(path);
   const legacyPath = join(agentDir(), LEGACY_ACCOUNTS_FILE);
-  if (!existsSync(legacyPath) || settings.legacyAccountsMigrated === true) return settings;
+  if (!existsSync(legacyPath) || settings.legacyAccountsMigrated === true) {
+    return sanitizeRoutingFields(settings);
+  }
 
   const legacy = readSettings(legacyPath);
   if (
@@ -79,18 +106,28 @@ export function loadAntigravitySettings(): Settings {
     accounts: { ...legacy.accounts, ...(isObject(settings.accounts) ? settings.accounts : {}) },
   };
   // Reads leave the V3 store untouched; explicit updates commit the unified copy.
-  return merged;
+  return sanitizeRoutingFields(merged);
 }
 
 /** Re-read before patching so account and tool writes preserve each other's fields. */
 export function updateAntigravitySettings(patch: Settings): void {
   const settings = loadAntigravitySettings();
-  writeSettings(join(agentDir(), SETTINGS_FILE), { ...settings, ...patch, version: 1 });
+  const next = sanitizeRoutingFields({ ...settings, ...patch, version: 1 });
+  writeSettings(join(agentDir(), SETTINGS_FILE), next);
 }
 
 export const ACCOUNT_ROUTING_MODES = ["sticky-failover", "active-only", "pool"] as const;
 export type AccountRoutingMode = (typeof ACCOUNT_ROUTING_MODES)[number];
 export const DEFAULT_ACCOUNT_ROUTING: AccountRoutingMode = "sticky-failover";
+export type AccountRoutingSource = "env" | "account" | "global" | "default";
+
+export type ResolvedAccountRouting = {
+  mode: AccountRoutingMode;
+  source: AccountRoutingSource;
+  envMode?: AccountRoutingMode;
+  globalMode: AccountRoutingMode;
+  accountOverride?: AccountRoutingMode;
+};
 
 export function parseAccountRoutingMode(value: unknown): AccountRoutingMode | undefined {
   if (typeof value !== "string") return undefined;
@@ -101,23 +138,146 @@ export function parseAccountRoutingMode(value: unknown): AccountRoutingMode | un
   return undefined;
 }
 
-/**
- * Resolve multi-account routing mode:
- * ANTIGRAVITY_ACCOUNT_ROUTING env (case-insensitive) -> pi-antigravity.json `accountRouting` -> `"sticky-failover"`.
- * Invalid values fall back cleanly to `"sticky-failover"`.
- */
-export function resolveAccountRoutingMode(): AccountRoutingMode {
-  const envRaw = process.env.ANTIGRAVITY_ACCOUNT_ROUTING ?? process.env.NOAGY_ACCOUNT_ROUTING;
-  if (envRaw !== undefined && envRaw.trim() !== "") {
-    return parseAccountRoutingMode(envRaw) ?? DEFAULT_ACCOUNT_ROUTING;
+export function parseAccountRoutingOverrides(value: unknown): Record<string, AccountRoutingMode> {
+  if (!isObject(value)) return {};
+  const overrides: Record<string, AccountRoutingMode> = {};
+  for (const [rawId, rawMode] of Object.entries(value)) {
+    const id = rawId.trim();
+    const parsed = parseAccountRoutingMode(rawMode);
+    if (id && parsed) {
+      overrides[id] = parsed;
+    }
   }
+  return overrides;
+}
+
+export function listAccountRoutingOverrides(): Record<string, AccountRoutingMode> {
   try {
-    const fromSettings = parseAccountRoutingMode(loadAntigravitySettings().accountRouting);
-    if (fromSettings) return fromSettings;
+    return parseAccountRoutingOverrides(loadAntigravitySettings().accountRoutingOverrides);
+  } catch {
+    return {};
+  }
+}
+
+export function activeRoutingEnvVar(): { name: string; value: string } | undefined {
+  const primary = process.env.ANTIGRAVITY_ACCOUNT_ROUTING;
+  if (primary !== undefined && primary.trim() !== "") {
+    return { name: "ANTIGRAVITY_ACCOUNT_ROUTING", value: primary.trim() };
+  }
+  const legacy = process.env.NOAGY_ACCOUNT_ROUTING;
+  if (legacy !== undefined && legacy.trim() !== "") {
+    return { name: "NOAGY_ACCOUNT_ROUTING", value: legacy.trim() };
+  }
+  return undefined;
+}
+
+/**
+ * Resolve multi-account routing details for an account (or current `activeAccountId` if omitted):
+ * env var (`env`) -> `accountRoutingOverrides[accountId]` (`account`) -> `accountRouting` (`global`) -> `"sticky-failover"` (`default`).
+ */
+export function resolveAccountRouting(accountId?: string): ResolvedAccountRouting {
+  let settings: Settings = {};
+  try {
+    settings = loadAntigravitySettings();
   } catch {
     // Unreadable settings fall back cleanly here; store callers surface corruption.
   }
-  return DEFAULT_ACCOUNT_ROUTING;
+
+  const globalParsed = parseAccountRoutingMode(settings.accountRouting);
+  const globalMode = globalParsed ?? DEFAULT_ACCOUNT_ROUTING;
+  const overrides = parseAccountRoutingOverrides(settings.accountRoutingOverrides);
+
+  const rawTarget =
+    accountId !== undefined
+      ? accountId
+      : typeof settings.activeAccountId === "string"
+        ? settings.activeAccountId
+        : undefined;
+  const targetId = rawTarget?.trim();
+  const accountOverride = targetId
+    ? (overrides[targetId] ?? overrides[targetId.toLowerCase()])
+    : undefined;
+
+  const envEntry = activeRoutingEnvVar();
+  if (envEntry) {
+    const envMode = parseAccountRoutingMode(envEntry.value) ?? DEFAULT_ACCOUNT_ROUTING;
+    return {
+      mode: envMode,
+      source: "env",
+      envMode,
+      globalMode,
+      accountOverride,
+    };
+  }
+
+  if (accountOverride) {
+    return {
+      mode: accountOverride,
+      source: "account",
+      globalMode,
+      accountOverride,
+    };
+  }
+
+  if (globalParsed) {
+    return {
+      mode: globalParsed,
+      source: "global",
+      globalMode,
+    };
+  }
+
+  return {
+    mode: DEFAULT_ACCOUNT_ROUTING,
+    source: "default",
+    globalMode,
+  };
+}
+
+/**
+ * Resolve multi-account routing mode:
+ * ANTIGRAVITY_ACCOUNT_ROUTING env (case-insensitive) -> per-account override -> pi-antigravity.json `accountRouting` -> `"sticky-failover"`.
+ * Invalid values fall back cleanly to `"sticky-failover"`.
+ */
+export function resolveAccountRoutingMode(accountId?: string): AccountRoutingMode {
+  return resolveAccountRouting(accountId).mode;
+}
+
+export function setGlobalAccountRouting(
+  mode: AccountRoutingMode,
+  options?: { clearOverrides?: boolean },
+): void {
+  const validMode = parseAccountRoutingMode(mode);
+  if (!validMode) {
+    throw new Error(`Unsupported account routing mode: ${String(mode)}`);
+  }
+  updateAntigravitySettings({
+    accountRouting: validMode,
+    ...(options?.clearOverrides ? { accountRoutingOverrides: undefined } : {}),
+  });
+}
+
+export function setAccountRoutingOverride(accountId: string, mode?: AccountRoutingMode): void {
+  const id = accountId.trim();
+  if (!id) {
+    throw new Error("Account ID is required to configure a per-account routing override.");
+  }
+  let validMode: AccountRoutingMode | undefined;
+  if (mode !== undefined) {
+    validMode = parseAccountRoutingMode(mode);
+    if (!validMode) {
+      throw new Error(`Unsupported account routing mode: ${String(mode)}`);
+    }
+  }
+  const overrides = parseAccountRoutingOverrides(loadAntigravitySettings().accountRoutingOverrides);
+  if (validMode === undefined) {
+    delete overrides[id];
+  } else {
+    overrides[id] = validMode;
+  }
+  updateAntigravitySettings({
+    accountRoutingOverrides: Object.keys(overrides).length > 0 ? overrides : undefined,
+  });
 }
 
 /**

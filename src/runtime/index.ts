@@ -6,7 +6,14 @@ export { isHardQuotaWall } from "./retry.js";
 export {
   ACCOUNT_ROUTING_MODES,
   DEFAULT_ACCOUNT_ROUTING,
+  listAccountRoutingOverrides,
+  parseAccountRoutingMode,
+  resolveAccountRouting,
   resolveAccountRoutingMode,
   resolveMaxStickyHops,
+  setAccountRoutingOverride,
+  setGlobalAccountRouting,
   type AccountRoutingMode,
+  type AccountRoutingSource,
+  type ResolvedAccountRouting,
 } from "../settings.js";

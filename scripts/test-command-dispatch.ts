@@ -101,8 +101,13 @@ setHealthSelection({
 const doctorSnapshot = buildDoctorSnapshot();
 expect(doctorSnapshot.error).not.toContain("test@example.com");
 expect(doctorSnapshot.selectedAccount).toBe("[redacted-account]");
-expect(formatDoctorReport(doctorSnapshot)).toContain("linked=0");
-expect(formatDoctorTab(doctorSnapshot)).toContain("linked=0");
+const doctorReport = formatDoctorReport(doctorSnapshot);
+expect(doctorReport).toContain("linked=0");
+expect(doctorReport).toContain("routingMode=");
+expect(doctorReport).toContain("maxStickyHops=");
+const doctorTab = formatDoctorTab(doctorSnapshot);
+expect(doctorTab).toContain("linked=0");
+expect(doctorTab).toContain("Routing");
 setLastError(undefined);
 setHealthSelection({
 	selectedAccount: "none",

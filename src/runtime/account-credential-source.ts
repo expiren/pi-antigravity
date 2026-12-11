@@ -63,7 +63,7 @@ export class AccountCredentialSource implements CredentialSource {
     try {
       return await getActiveApiKey();
     } catch (err) {
-      const mode = resolveAccountRoutingMode();
+      const mode = resolveAccountRoutingMode(currentId);
       const refreshErr = err instanceof OAuthRefreshError ? err : undefined;
       if (
         refreshErr &&
@@ -88,7 +88,7 @@ export class AccountCredentialSource implements CredentialSource {
   }
 
   async failed(observation: CredentialFailure): Promise<boolean> {
-    const mode = resolveAccountRoutingMode();
+    const mode = resolveAccountRoutingMode(this.activeAccountId ?? this.resolveCurrentActiveId());
     if (mode === "active-only") {
       this.rolloverEligible = false;
       return false;
@@ -111,7 +111,7 @@ export class AccountCredentialSource implements CredentialSource {
   }
 
   async rotate(excluded: ReadonlySet<string>): Promise<AntigravityApiKey | undefined> {
-    const mode = resolveAccountRoutingMode();
+    const mode = resolveAccountRoutingMode(this.activeAccountId ?? this.resolveCurrentActiveId());
     if (mode === "active-only") return undefined;
     if (mode === "pool") return failoverToNextAccount(excluded);
     if (!this.rolloverEligible || this.stickyHops >= resolveMaxStickyHops()) return undefined;

@@ -22,6 +22,19 @@ import {
   resolvedCatalog,
 } from "../models/index.js";
 import {
+  ACCOUNT_ROUTING_MODES,
+  DEFAULT_ACCOUNT_ROUTING,
+  activeRoutingEnvVar,
+  listAccountRoutingOverrides,
+  resolveAccountRouting,
+  resolveMaxStickyHops,
+  setAccountRoutingOverride,
+  setGlobalAccountRouting,
+  type AccountRoutingMode,
+  type AccountRoutingSource,
+  type ResolvedAccountRouting,
+} from "../settings.js";
+import {
   getAntigravityToolStates,
   setAllAntigravityToolsEnabled,
   toggleAntigravityTool,
@@ -35,6 +48,7 @@ import {
   deriveUniqueShortLabels,
   fetchAccountModelsUsage,
   fetchAccountUsage,
+  formatAccountRoutingLine,
   formatAccountsDashboard,
   formatQuotaBar,
   formatQuotaCountdown,
@@ -63,6 +77,11 @@ export type DoctorSnapshot = {
   provider: string;
   activeAccountLabel: string;
   linkedAccountsCount: number;
+  routingMode?: AccountRoutingMode;
+  routingSource?: AccountRoutingSource;
+  routingGlobalMode?: AccountRoutingMode;
+  routingMaxStickyHops?: number;
+  routingOverrides?: string[];
   enabledTools: string[];
   totalToolsCount: number;
   resolvedRuntimeModel: string;
@@ -102,6 +121,7 @@ export type DashboardActions = {
   onToggleTool?: (name: AntigravityToolName) => void;
   onToggleAllTools?: () => void;
   onRefreshDoctor?: () => void;
+  onRoutingChanged?: () => void;
 };
 
 export type DashboardComponentOptions = {
@@ -148,11 +168,24 @@ export function buildDoctorSnapshot(
     healthReport = `health unavailable: ${safeDashboardError(error)}`;
   }
   const selectedAccount = d.healthSelection?.selectedAccount ?? "none";
+  const resolvedRouting = resolveAccountRouting(active?.accountId);
+  const routingMaxStickyHops = resolveMaxStickyHops();
+  const routingOverrides = Object.entries(listAccountRoutingOverrides()).map(([id, mode]) => {
+    const matched = store.accounts[id];
+    const maskedLabel =
+      maskEmail(matched?.email) || (id.includes("@") ? maskEmail(id) : "[redacted-account]");
+    return `${maskedLabel}=${mode}`;
+  });
 
   return {
     provider: PROVIDER_ID,
     activeAccountLabel: activeAccountLabel || "none",
     linkedAccountsCount: accounts.length,
+    routingMode: resolvedRouting.mode,
+    routingSource: resolvedRouting.source,
+    routingGlobalMode: resolvedRouting.globalMode,
+    routingMaxStickyHops,
+    routingOverrides,
     enabledTools,
     totalToolsCount: toolStates.length,
     resolvedRuntimeModel: d.resolvedRuntimeModel || "none",
@@ -190,6 +223,13 @@ export function formatDoctorReport(snapshot: DoctorSnapshot): string {
     `lastProjectId=${snapshot.projectId}`,
     `linkedAccounts=${snapshot.linkedAccountsCount || "none"}`,
     `activeAccount=${snapshot.activeAccountLabel}`,
+    `routingMode=${snapshot.routingMode ?? DEFAULT_ACCOUNT_ROUTING}`,
+    `routingSource=${snapshot.routingSource ?? "default"}`,
+    `routingGlobalMode=${snapshot.routingGlobalMode ?? DEFAULT_ACCOUNT_ROUTING}`,
+    `maxStickyHops=${snapshot.routingMaxStickyHops ?? resolveMaxStickyHops()}`,
+    `routingOverrides=${snapshot.routingOverrides?.length ?? 0}${
+      snapshot.routingOverrides?.length ? ` (${snapshot.routingOverrides.join(",")})` : ""
+    }`,
     `enabledTools=${snapshot.enabledTools.length}/${snapshot.totalToolsCount} (${snapshot.enabledTools.join(",") || "none"})`,
     ...(snapshot.latencyMs !== undefined ? [`lastLatencyMs=${snapshot.latencyMs}`] : []),
     `toolSchemaWarnings=${snapshot.toolSchemaWarnings}`,
@@ -451,9 +491,17 @@ export function formatDoctorTab(
       ? `${snapshot.enabledTools.length}/${snapshot.totalToolsCount} (${snapshot.enabledTools.join(", ")})`
       : `0/${snapshot.totalToolsCount} (all disabled)`;
 
+  const overrides = snapshot.routingOverrides ?? [];
+  const routingSummary = `${snapshot.routingMode ?? DEFAULT_ACCOUNT_ROUTING} (${
+    snapshot.routingSource ?? "default"
+  }), maxStickyHops=${snapshot.routingMaxStickyHops ?? resolveMaxStickyHops()}, overrides=${
+    overrides.length
+  }${overrides.length > 0 ? ` (${overrides.join(", ")})` : ""}`;
+
   const rows: [string, string, boolean?][] = [
     ["Provider", `${snapshot.provider} (native-streamSimple)`],
     ["Account", `${snapshot.activeAccountLabel} (${snapshot.linkedAccountsCount} linked)`],
+    ["Routing", routingSummary],
     ["Tools", toolsSummary],
     ["Last model", snapshot.resolvedRuntimeModel],
     ["Model debug", snapshot.matchedModelDebug],
@@ -489,10 +537,95 @@ export function formatDoctorTab(
     .join("\n");
 }
 
+type RoutingSelectionAction =
+  | {
+      scope: "global";
+      mode: AccountRoutingMode;
+    }
+  | {
+      scope: "account";
+      accountId: string;
+      label: string;
+      mode?: AccountRoutingMode;
+    };
+
+type RoutingPickerState =
+  | {
+      step: "scope";
+      targetAccountId: string;
+      targetLabel: string;
+      hasOverride: boolean;
+      selectedOptionIndex: number;
+    }
+  | {
+      step: "mode";
+      scope: "account" | "global";
+      targetAccountId: string;
+      targetLabel: string;
+      hasOverride: boolean;
+      globalMode: AccountRoutingMode;
+      selectedOptionIndex: number;
+    };
+
+type RoutingPickerOption = {
+  value: string;
+  label: string;
+  description: string;
+};
+
+const ROUTING_MODE_DESCRIPTIONS: Record<AccountRoutingMode, string> = {
+  "sticky-failover": "pin parallel work to active account; roll over on hard quota/auth",
+  "active-only": "stay strictly on active account; never wake idle accounts",
+  pool: "multi-account pool rotation and concurrent reservations",
+};
+
+function applyRoutingSelection(selection: RoutingSelectionAction): {
+  text: string;
+  tone: "success" | "warning";
+  resolved: ResolvedAccountRouting;
+} {
+  if (selection.scope === "global") {
+    setGlobalAccountRouting(selection.mode, { clearOverrides: true });
+  } else {
+    setAccountRoutingOverride(selection.accountId, selection.mode);
+  }
+  const targetAccountId = selection.scope === "account" ? selection.accountId : undefined;
+  const resolved = resolveAccountRouting(targetAccountId);
+  const envInfo = activeRoutingEnvVar();
+
+  let summary: string;
+  if (selection.scope === "global") {
+    summary = `Routing set to ${selection.mode} for all accounts (overrides cleared)`;
+  } else if (selection.mode === undefined) {
+    summary = `Routing for ${selection.label} set to inherit global (${resolved.globalMode})`;
+  } else {
+    summary = `Routing override for ${selection.label} set to ${selection.mode}`;
+  }
+
+  if (envInfo && resolved.source === "env") {
+    const savedBrief =
+      selection.scope === "global"
+        ? `global=${selection.mode}`
+        : selection.mode === undefined
+          ? `${selection.label} inherit`
+          : `${selection.label}=${selection.mode}`;
+    return {
+      text: `✓ Saved ${savedBrief} (${envInfo.name} takes precedence until unset)`,
+      tone: "warning",
+      resolved,
+    };
+  }
+  return {
+    text: `✓ ${summary}`,
+    tone: "success",
+    resolved,
+  };
+}
+
 /**
  * Terminal component for the multi-tab Antigravity control center.
  * Tabs:
- *  1. Accounts: quota bars, switch account, unlink account
+ *  1. Accounts: quota bars, switch account, routing mode, unlink account
  *  2. Models: model quota table, refresh catalog & quotas
  *  3. Tools: enable/disable Antigravity tools with persistence
  *  4. Doctor: sanitized provider diagnostics
@@ -502,6 +635,8 @@ export class AntigravityDashboardComponent {
   private activeTab: DashboardTabId;
   private selectedIndex: number;
   private confirmDeleteIndex?: number;
+  private routingSnapshot: ResolvedAccountRouting;
+  private routingPicker?: RoutingPickerState;
   private selectedModelIndex = 0;
   private showAllModels: boolean;
   private modelsRefreshing = false;
@@ -535,6 +670,20 @@ export class AntigravityDashboardComponent {
     this.theme = theme;
     this.keybindings = keybindings;
     this.onDone = onDone;
+    this.routingSnapshot = resolveAccountRouting(this.getActiveAccountRow()?.accountId);
+    this.syncRoutingState(false);
+  }
+
+  private syncRoutingState(clearMissingOverrides: boolean): void {
+    const overrides = listAccountRoutingOverrides();
+    for (const row of this.rows) {
+      if (Object.prototype.hasOwnProperty.call(overrides, row.accountId)) {
+        row.routingOverride = overrides[row.accountId];
+      } else if (clearMissingOverrides) {
+        delete row.routingOverride;
+      }
+    }
+    this.routingSnapshot = resolveAccountRouting(this.getActiveAccountRow()?.accountId);
   }
 
   getTab(): DashboardTabId {
@@ -545,7 +694,9 @@ export class AntigravityDashboardComponent {
     if (this.settled || this.activeTab === tab) return;
     this.activeTab = tab;
     this.confirmDeleteIndex = undefined;
+    this.routingPicker = undefined;
     this.statusToast = undefined;
+    this.syncRoutingState(false);
     this.invalidate();
     this.actions.onTabChange?.(tab);
   }
@@ -584,6 +735,8 @@ export class AntigravityDashboardComponent {
       this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, Math.max(0, rows.length - 1)));
     }
     this.confirmDeleteIndex = undefined;
+    this.routingPicker = undefined;
+    this.syncRoutingState(false);
     this.invalidate();
   }
 
@@ -626,6 +779,11 @@ export class AntigravityDashboardComponent {
 
   handleInput(data: string): void {
     if (this.settled) return;
+
+    if (this.activeTab === "accounts" && this.routingPicker) {
+      this.handleRoutingPickerInput(data);
+      return;
+    }
 
     // Esc / cancel: clear delete confirmation first, otherwise close TUI
     if (this.keybindings.matches(data, "tui.select.cancel") || matchesKey(data, "q")) {
@@ -704,6 +862,24 @@ export class AntigravityDashboardComponent {
       return;
     }
 
+    if (matchesKey(data, "m")) {
+      if (isKeyRepeat(data)) return;
+      const selected = this.rows[this.selectedIndex];
+      if (!selected) return;
+      this.confirmDeleteIndex = undefined;
+      const resolved = resolveAccountRouting(selected.accountId);
+      const hasOverride = Boolean(resolved.accountOverride ?? selected.routingOverride);
+      this.routingPicker = {
+        step: "scope",
+        targetAccountId: selected.accountId,
+        targetLabel: selected.shortLabel,
+        hasOverride,
+        selectedOptionIndex: 0,
+      };
+      this.invalidate();
+      return;
+    }
+
     if (this.keybindings.matches(data, "tui.select.confirm")) {
       const selected = this.rows[this.selectedIndex];
       if (!selected) return;
@@ -743,6 +919,154 @@ export class AntigravityDashboardComponent {
       this.confirmDeleteIndex = undefined;
       this.invalidate();
     }
+  }
+
+  private getRoutingPickerOptions(picker: RoutingPickerState): RoutingPickerOption[] {
+    if (picker.step === "scope") {
+      const resolved = resolveAccountRouting(picker.targetAccountId);
+      const accountOverride = resolved.accountOverride;
+      return [
+        {
+          value: "account",
+          label: `Selected account (${picker.targetLabel})`,
+          description: accountOverride
+            ? `override: ${accountOverride}`
+            : `inherits global (${resolved.globalMode})`,
+        },
+        {
+          value: "global",
+          label: "All accounts (global, clears overrides)",
+          description: `current global: ${resolved.globalMode}`,
+        },
+      ];
+    }
+
+    const modeOptions: RoutingPickerOption[] = ACCOUNT_ROUTING_MODES.map((mode) => ({
+      value: mode,
+      label: mode,
+      description: ROUTING_MODE_DESCRIPTIONS[mode],
+    }));
+    if (picker.scope === "account" && picker.hasOverride) {
+      modeOptions.push({
+        value: "inherit",
+        label: `Inherit global (${picker.globalMode})`,
+        description: "remove per-account override",
+      });
+    }
+    return modeOptions;
+  }
+
+  private handleRoutingPickerInput(data: string): void {
+    const picker = this.routingPicker;
+    if (!picker) return;
+
+    if (this.keybindings.matches(data, "tui.select.cancel") || matchesKey(data, "q")) {
+      this.routingPicker = undefined;
+      this.invalidate();
+      return;
+    }
+
+    const options = this.getRoutingPickerOptions(picker);
+    if (options.length === 0) return;
+
+    if (this.keybindings.matches(data, "tui.select.up") || matchesKey(data, "k")) {
+      picker.selectedOptionIndex =
+        (picker.selectedOptionIndex - 1 + options.length) % options.length;
+      this.invalidate();
+      return;
+    }
+
+    if (this.keybindings.matches(data, "tui.select.down") || matchesKey(data, "j")) {
+      picker.selectedOptionIndex = (picker.selectedOptionIndex + 1) % options.length;
+      this.invalidate();
+      return;
+    }
+
+    if (this.keybindings.matches(data, "tui.select.confirm")) {
+      const chosen = options[picker.selectedOptionIndex];
+      if (!chosen) return;
+      if (picker.step === "scope") {
+        const chosenScope = chosen.value === "global" ? "global" : "account";
+        const resolved = resolveAccountRouting(picker.targetAccountId);
+        const hasOverride = Boolean(
+          resolved.accountOverride ?? this.rows[this.selectedIndex]?.routingOverride,
+        );
+        const nextPicker: RoutingPickerState = {
+          step: "mode",
+          scope: chosenScope,
+          targetAccountId: picker.targetAccountId,
+          targetLabel: picker.targetLabel,
+          hasOverride,
+          globalMode: resolved.globalMode,
+          selectedOptionIndex: 0,
+        };
+        const nextOptions = this.getRoutingPickerOptions(nextPicker);
+        const currentValue =
+          chosenScope === "global"
+            ? resolved.globalMode
+            : (resolved.accountOverride ?? resolved.globalMode);
+        const defaultIdx = nextOptions.findIndex((o) => o.value === currentValue);
+        if (defaultIdx >= 0) {
+          nextPicker.selectedOptionIndex = defaultIdx;
+        }
+        this.routingPicker = nextPicker;
+        this.invalidate();
+        return;
+      }
+
+      const selection: RoutingSelectionAction =
+        picker.scope === "global"
+          ? { scope: "global", mode: chosen.value as AccountRoutingMode }
+          : {
+              scope: "account",
+              accountId: picker.targetAccountId,
+              label: picker.targetLabel,
+              mode: chosen.value === "inherit" ? undefined : (chosen.value as AccountRoutingMode),
+            };
+      const outcome = applyRoutingSelection(selection);
+      this.routingPicker = undefined;
+      this.syncRoutingState(true);
+      this.statusToast = { text: outcome.text, tone: outcome.tone };
+      this.doctorSnapshot = buildDoctorSnapshot();
+      this.invalidate();
+      this.actions.onRoutingChanged?.();
+    }
+  }
+
+  private renderRoutingPicker(colorizer: DashboardColorizer): string {
+    const picker = this.routingPicker;
+    if (!picker) return "";
+    const th = this.theme;
+    const options = this.getRoutingPickerOptions(picker);
+    const titleScope =
+      picker.step === "scope"
+        ? picker.targetLabel
+        : picker.scope === "global"
+          ? "All accounts (global)"
+          : `Account: ${picker.targetLabel}`;
+    const stepTitle =
+      picker.step === "scope" ? "Step 1/2 · Choose scope:" : "Step 2/2 · Choose routing mode:";
+
+    const lines: string[] = [th.bold(th.fg("accent", `Configure routing (${titleScope})`))];
+    const envInfo = activeRoutingEnvVar();
+    if (envInfo) {
+      lines.push(
+        th.fg(
+          "warning",
+          `Notice: ${envInfo.name}=${envInfo.value} overrides saved config until unset.`,
+        ),
+      );
+    }
+    lines.push(colorizer.dim(stepTitle));
+    for (let i = 0; i < options.length; i++) {
+      const opt = options[i];
+      const selected = i === picker.selectedOptionIndex;
+      const cursor = selected ? colorizer.cursor("> ") : "  ";
+      const label = selected ? th.bold(th.fg("accent", opt.label)) : opt.label;
+      const desc = opt.description ? `  ${colorizer.dim(`— ${opt.description}`)}` : "";
+      lines.push(`${cursor}${label}${desc}`);
+    }
+    return lines.join("\n");
   }
 
   private handleModelsInput(data: string): void {
@@ -847,9 +1171,12 @@ export class AntigravityDashboardComponent {
   private renderFooterHint(): string {
     const th = this.theme;
     if (this.activeTab === "accounts") {
+      if (this.routingPicker) {
+        return th.fg("dim", "↑↓ Move · Enter Confirm · Esc Cancel");
+      }
       return th.fg(
         "dim",
-        "↑↓ Move · Enter Switch · r Refresh · d Unlink · Tab/←→/1-4 Switch tab · Esc Quit",
+        "↑↓ Move · Enter Switch · m Routing · r Refresh · d Unlink · Tab/←→/1-4 Switch tab · Esc Quit",
       );
     }
     if (this.activeTab === "models") {
@@ -891,13 +1218,21 @@ export class AntigravityDashboardComponent {
     let body: string;
     if (this.activeTab === "accounts") {
       if (this.rows.length === 0) {
-        body = colorizer.dim("No linked Antigravity accounts. Run /login antigravity first.");
+        body = [
+          formatAccountRoutingLine(this.routingSnapshot, colorizer),
+          "",
+          colorizer.dim("No linked Antigravity accounts. Run /login antigravity first."),
+        ].join("\n");
       } else {
         body = formatAccountsDashboard(this.rows, {
           selectedIndex: this.selectedIndex,
           colorizer,
+          routing: this.routingSnapshot,
           now: Date.now(),
         });
+      }
+      if (this.routingPicker) {
+        body = `${body}\n\n${this.renderRoutingPicker(colorizer)}`;
       }
     } else if (this.activeTab === "models") {
       body = formatModelsTab(this.getActiveAccountRow(), {
@@ -1236,6 +1571,7 @@ async function runInteractiveDashboard(
               loadedAccounts.delete(target.accountId);
               loadedModels.delete(target.accountId);
               const shortLabelMap = deriveUniqueShortLabels(access);
+              const routingOverrides = listAccountRoutingOverrides();
               const usageByAccount = new Map(rows.map((r) => [r.accountId, r]));
               rows = access.map((acc, idx) => {
                 const prev = usageByAccount.get(acc.accountId);
@@ -1245,6 +1581,7 @@ async function runInteractiveDashboard(
                   email: acc.email,
                   shortLabel: shortLabelMap.get(acc.accountId) || acc.email || acc.accountId,
                   active: acc.active,
+                  routingOverride: routingOverrides[acc.accountId],
                   loading: prev
                     ? prev.loading || (acc.active && !loadedAccounts.has(acc.accountId))
                     : false,
@@ -1318,6 +1655,10 @@ async function runInteractiveDashboard(
           onRefreshDoctor: () => {
             component?.updateDoctor(buildDoctorSnapshot(options?.pi));
             component?.setStatus("✓ Doctor refreshed", "success");
+            requestRender?.();
+          },
+          onRoutingChanged: () => {
+            component?.updateDoctor(buildDoctorSnapshot(options?.pi));
             requestRender?.();
           },
         },
@@ -1397,20 +1738,85 @@ async function runHeadlessDashboard(
     }),
   );
 
-  const dashboardOutput = formatAccountsDashboard(rows, { now: Date.now() });
+  const activeId = (rows.find((r) => r.active) ?? rows[0])?.accountId;
+  const dashboardOutput = formatAccountsDashboard(rows, {
+    routing: resolveAccountRouting(activeId),
+    now: Date.now(),
+  });
   const hint = "Open the interactive control center in TUI: /antigravity";
   emitCommandOutput(ctx, `Antigravity accounts\n\n${dashboardOutput}\n\n${hint}`);
 
-  if (!ctx.hasUI || rows.length < 2) return;
-  const choices = rows.map((row) => ({
-    row,
-    label: `${row.active ? "* " : ""}${row.index}. ${row.shortLabel}`,
-  }));
+  if (!ctx.hasUI || rows.length === 0 || typeof ctx.ui.select !== "function") return;
+  const switchChoices =
+    rows.length >= 2
+      ? rows.map((row) => ({
+          row,
+          label: `${row.active ? "* " : ""}${row.index}. ${row.shortLabel}`,
+        }))
+      : [];
+  const configureActionLabel = "Configure routing mode";
   const selected = await ctx.ui.select(
-    "Switch Antigravity account",
-    choices.map((choice) => choice.label),
+    rows.length >= 2 ? "Switch Antigravity account" : "Antigravity account action",
+    [...switchChoices.map((choice) => choice.label), configureActionLabel],
   );
-  const chosen = choices.find((choice) => choice.label === selected)?.row;
+  if (!selected) return;
+  if (selected === configureActionLabel) {
+    const scopeChoices: Array<
+      | { scope: "global"; label: string }
+      | { scope: "account"; row: DashboardAccountRow; label: string }
+    > = [
+      { scope: "global", label: "All accounts (global, clears overrides)" },
+      ...rows.map((row) => ({
+        scope: "account" as const,
+        row,
+        label: `${row.index}. ${row.shortLabel}${row.routingOverride ? ` [${row.routingOverride}]` : ""}`,
+      })),
+    ];
+    const pickedScopeLabel = await ctx.ui.select(
+      "Select routing scope",
+      scopeChoices.map((c) => c.label),
+    );
+    const pickedScope = scopeChoices.find((c) => c.label === pickedScopeLabel);
+    if (!pickedScope) return;
+
+    const targetAccountId = pickedScope.scope === "account" ? pickedScope.row.accountId : undefined;
+    const resolved = resolveAccountRouting(targetAccountId);
+    const hasOverride =
+      pickedScope.scope === "account" &&
+      Boolean(resolved.accountOverride ?? pickedScope.row.routingOverride);
+    const modeOptions: Array<{ label: string; mode?: AccountRoutingMode }> = [
+      ...ACCOUNT_ROUTING_MODES.map((mode) => ({ label: mode, mode })),
+      ...(hasOverride
+        ? [{ label: `Inherit global (${resolved.globalMode})`, mode: undefined }]
+        : []),
+    ];
+    const pickedModeLabel = await ctx.ui.select(
+      pickedScope.scope === "global"
+        ? "Select global routing mode"
+        : `Select routing mode for ${pickedScope.row.shortLabel}`,
+      modeOptions.map((o) => o.label),
+    );
+    const pickedMode = modeOptions.find((o) => o.label === pickedModeLabel);
+    if (!pickedMode) return;
+
+    const outcome = applyRoutingSelection(
+      pickedScope.scope === "global"
+        ? { scope: "global", mode: pickedMode.mode! }
+        : {
+            scope: "account",
+            accountId: pickedScope.row.accountId,
+            label: pickedScope.row.shortLabel,
+            mode: pickedMode.mode,
+          },
+    );
+    emitCommandOutput(
+      ctx,
+      outcome.text.replace(/^✓\s*/, ""),
+      outcome.tone === "warning" ? "warning" : "info",
+    );
+    return;
+  }
+  const chosen = switchChoices.find((choice) => choice.label === selected)?.row;
   if (!chosen || chosen.active) return;
   const account = await activateAccount(String(chosen.index));
   emitCommandOutput(ctx, `Switched to ${account.email || account.accountId}`);
@@ -1443,12 +1849,14 @@ export async function runAccountsDashboard(
   }
 
   const shortLabelMap = deriveUniqueShortLabels(access);
+  const routingOverrides = listAccountRoutingOverrides();
   const rows: DashboardAccountRow[] = access.map((acc, index) => ({
     index: index + 1,
     accountId: acc.accountId,
     email: acc.email,
     shortLabel: shortLabelMap.get(acc.accountId) || acc.email || acc.accountId,
     active: acc.active,
+    routingOverride: routingOverrides[acc.accountId],
     loading: acc.accountId === activeId,
   }));
 

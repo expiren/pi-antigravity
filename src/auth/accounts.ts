@@ -13,6 +13,7 @@ import {
 } from "../client/client.js";
 import {
   loadAntigravitySettings,
+  parseAccountRoutingOverrides,
   resolveMaxStickyHops,
   updateAntigravitySettings,
 } from "../settings.js";
@@ -646,6 +647,11 @@ export async function removeAccount(selector: string): Promise<StoredAccount | u
   const store = loadAccountStore();
   const accountId = findAccountId(store, selector);
   if (!accountId) throw new Error(`Antigravity account not found: ${selector}`);
+  const overrides = parseAccountRoutingOverrides(loadAntigravitySettings().accountRoutingOverrides);
+  const hadOverride = accountId in overrides;
+  if (hadOverride) {
+    delete overrides[accountId];
+  }
   delete store.accounts[accountId];
   let next: StoredAccount | undefined;
   if (store.activeAccountId === accountId) {
@@ -658,7 +664,14 @@ export async function removeAccount(selector: string): Promise<StoredAccount | u
     store.activeAccountId = next?.accountId;
     writeActiveCredential(next);
   }
-  saveAccountStore(store);
+  if (hadOverride) {
+    updateAntigravitySettings({
+      ...store,
+      accountRoutingOverrides: Object.keys(overrides).length > 0 ? overrides : undefined,
+    });
+  } else {
+    saveAccountStore(store);
+  }
   return next;
 }
 

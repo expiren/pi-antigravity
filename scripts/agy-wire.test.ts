@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
 import {
+  activateAccount,
   bootstrapSessionProjects,
   clearAccountSessionCache,
   getActiveApiKey,
   listAccounts,
   loadAccountStore,
   readAccountApiKeys,
+  removeAccount,
   rolloverActiveAccount,
 } from "../src/auth/accounts.js";
 import {
@@ -38,12 +40,23 @@ import { HealthStore } from "../src/health/store.js";
 import { getModelEnum } from "../src/models/models.js";
 import {
   AccountCredentialSource,
+  listAccountRoutingOverrides,
   PersistentCredentialSource,
+  resolveAccountRouting,
   resolveAccountRoutingMode,
   resolveMaxStickyHops,
+  setAccountRoutingOverride,
+  setGlobalAccountRouting,
 } from "../src/runtime/index.js";
+import { loadAntigravitySettings } from "../src/settings.js";
 import { buildRequest, streamAntigravity } from "../src/stream/stream.js";
-import { AntigravityDashboardComponent, runAccountsDashboard } from "../src/ui/dashboard.js";
+import {
+  AntigravityDashboardComponent,
+  buildDoctorSnapshot,
+  formatDoctorReport,
+  formatDoctorTab,
+  runAccountsDashboard,
+} from "../src/ui/dashboard.js";
 import { fetchAccountUsage } from "../src/usage/usage.js";
 import { antigravityRequestEnvelope, clearSessionTrajectoryMap } from "../src/utils/util.js";
 
@@ -1568,4 +1581,431 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     expect(new Set([k1.token, k2.token, k3.token]).size).toBe(3);
     expect(Object.keys(store.snapshot().reservations).length).toBe(3);
   }, 15_000);
+
+  it("enforces routing override precedence (env > account > global > default), sanitization, Apply to all, Inherit global, and removeAccount cleanup", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "b@example.com", access: "tok-b", refresh: "ref-b" },
+      ],
+      "a@example.com",
+    );
+
+    // 1. Built-in default
+    expect(resolveAccountRouting()).toEqual({
+      mode: "sticky-failover",
+      source: "default",
+      globalMode: "sticky-failover",
+    });
+
+    // 2. Global setting
+    setGlobalAccountRouting("pool");
+    expect(resolveAccountRouting()).toEqual({
+      mode: "pool",
+      source: "global",
+      globalMode: "pool",
+    });
+    expect(resolveAccountRouting("a@example.com")).toEqual({
+      mode: "pool",
+      source: "global",
+      globalMode: "pool",
+    });
+
+    // 3. Per-account override takes precedence over global for active/explicit account, not others
+    setAccountRoutingOverride("a@example.com", "active-only");
+    setAccountRoutingOverride("b@example.com", "sticky-failover");
+    expect(resolveAccountRouting()).toEqual({
+      mode: "active-only",
+      source: "account",
+      globalMode: "pool",
+      accountOverride: "active-only",
+    });
+    expect(resolveAccountRoutingMode()).toBe("active-only");
+    expect(resolveAccountRouting("b@example.com")).toEqual({
+      mode: "sticky-failover",
+      source: "account",
+      globalMode: "pool",
+      accountOverride: "sticky-failover",
+    });
+
+    // 4. Env var overrides both account and global
+    process.env.ANTIGRAVITY_ACCOUNT_ROUTING = "sticky-failover";
+    expect(resolveAccountRouting("a@example.com")).toEqual({
+      mode: "sticky-failover",
+      source: "env",
+      envMode: "sticky-failover",
+      globalMode: "pool",
+      accountOverride: "active-only",
+    });
+    delete process.env.ANTIGRAVITY_ACCOUNT_ROUTING;
+
+    // 5. Sanitization drops invalid override modes on load/save
+    const rawSettings = JSON.parse(readFileSync(join(dir, "pi-antigravity.json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    rawSettings.accountRoutingOverrides = {
+      "a@example.com": "ACTIVE-ONLY",
+      "b@example.com": "not-a-valid-mode",
+      "  ": "pool",
+    };
+    writeFileSync(join(dir, "pi-antigravity.json"), JSON.stringify(rawSettings));
+    expect(loadAntigravitySettings().accountRoutingOverrides).toEqual({
+      "a@example.com": "active-only",
+    });
+    expect(resolveAccountRouting("b@example.com")).toEqual({
+      mode: "pool",
+      source: "global",
+      globalMode: "pool",
+    });
+
+    // 6. Inherit global clears one account override without touching global or others
+    setAccountRoutingOverride("b@example.com", "sticky-failover");
+    setAccountRoutingOverride("a@example.com", undefined);
+    expect(listAccountRoutingOverrides()).toEqual({ "b@example.com": "sticky-failover" });
+    expect(resolveAccountRouting("a@example.com")).toEqual({
+      mode: "pool",
+      source: "global",
+      globalMode: "pool",
+    });
+
+    // 7. removeAccount prunes stale override for the removed account while keeping other overrides
+    setAccountRoutingOverride("a@example.com", "active-only");
+    await removeAccount("a@example.com");
+    const afterRemoveDisk = JSON.parse(
+      readFileSync(join(dir, "pi-antigravity.json"), "utf8"),
+    ) as { accountRoutingOverrides?: Record<string, string> };
+    expect(afterRemoveDisk.accountRoutingOverrides).toEqual({ "b@example.com": "sticky-failover" });
+
+    // 8. Apply to all sets global and clears overrides
+    setGlobalAccountRouting("sticky-failover", { clearOverrides: true });
+    const afterApplyAllDisk = JSON.parse(
+      readFileSync(join(dir, "pi-antigravity.json"), "utf8"),
+    ) as { accountRouting?: string; accountRoutingOverrides?: Record<string, string> };
+    expect(afterApplyAllDisk.accountRouting).toBe("sticky-failover");
+    expect(afterApplyAllDisk.accountRoutingOverrides).toBeUndefined();
+    expect(listAccountRoutingOverrides()).toEqual({});
+  });
+
+  it("runtime honors per-account active-only override on A while global sticky-failover works after switching to B", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "b@example.com", access: "tok-b", refresh: "ref-b" },
+        { id: "c@example.com", access: "tok-c", refresh: "ref-c" },
+      ],
+      "a@example.com",
+      {
+        accountRouting: "sticky-failover",
+        accountRoutingOverrides: { "a@example.com": "active-only" },
+      },
+    );
+
+    const oauthCalls: string[] = [];
+    _setOAuthFetch(async (_input, init) => {
+      oauthCalls.push(String(init?.body ?? ""));
+      return Response.json({ access_token: "fresh", expires_in: 3600 });
+    });
+
+    const seenTokens: string[] = [];
+    _setAgyTransport(async (url, init) => {
+      const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+      if (url.endsWith(":loadCodeAssist")) {
+        return Response.json({ cloudaicompanionProject: "aicode-consumers" });
+      }
+      if (url.includes(":streamGenerateContent")) {
+        seenTokens.push(tok);
+        if (tok === "tok-a" || tok === "tok-b") {
+          return new Response("Individual quota reached. Resets in 4h.", { status: 429 });
+        }
+        return new Response(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [{ content: { parts: [{ text: `ok-${tok}` }] }, finishReason: "STOP" }],
+            },
+          })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    // Account A has active-only override -> hard quota refuses rollover; B & C untouched.
+    const store = new HealthStore(join(dir, "antigravity-account-health.json"));
+    const srcA = new PersistentCredentialSource("gemini-4-hydrogen-low", store);
+    await srcA.current();
+    expect(
+      await srcA.failed({
+        runtimeModel: "gemini-4-hydrogen-low",
+        projectId: "proj-a",
+        status: 429,
+        body: "Individual quota reached. Resets in 4h.",
+      }),
+    ).toBe(false);
+    expect(await srcA.rotate(new Set(["tok-a"]))).toBeUndefined();
+    expect(loadAccountStore().activeAccountId).toBe("a@example.com");
+
+    const acctA = new AccountCredentialSource();
+    await acctA.current();
+    expect(
+      await acctA.failed({
+        runtimeModel: "gemini-4-hydrogen-low",
+        projectId: "proj-a",
+        status: 429,
+        body: "Individual quota reached. Resets in 4h.",
+      }),
+    ).toBe(false);
+    expect(await acctA.rotate(new Set(["tok-a"]))).toBeUndefined();
+    expect(oauthCalls).toEqual([]);
+
+    // Switch active account to B (no override -> inherits global sticky-failover).
+    await activateAccount("b@example.com");
+    expect(resolveAccountRoutingMode()).toBe("sticky-failover");
+
+    const resB = await streamAntigravity(
+      testModel,
+      { messages: [{ role: "user", content: "from b", timestamp: Date.now() }] },
+      { credentialSource: new AccountCredentialSource(), reasoning: "low" },
+    ).result();
+    expect(resB.stopReason).toBe("stop");
+    expect(seenTokens).toEqual(["tok-b", "tok-c"]);
+    expect(loadAccountStore().activeAccountId).toBe("c@example.com");
+    expect(oauthCalls).toEqual([]);
+  }, 15_000);
+
+  it("Control Center TUI m picker, row badges, headless menu, env notice, and 4 Doctor readout persist changes with zero network calls", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "alice@example.com", access: "expired-a", refresh: "ref-a", expires: 0 },
+        { id: "bob@example.com", access: "expired-b", refresh: "ref-b", expires: 0 },
+      ],
+      "alice@example.com",
+    );
+
+    let oauthCount = 0;
+    let transportCount = 0;
+    _setOAuthFetch(async () => {
+      oauthCount++;
+      return Response.json({ access_token: "unexpected", expires_in: 3600 });
+    });
+    _setAgyTransport(async () => {
+      transportCount++;
+      return new Response("unexpected", { status: 500 });
+    });
+
+    const plainTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+    const kb = {
+      matches: (data: string, action: string) => {
+        if (action === "tui.select.cancel") return data === "\x1b";
+        if (action === "tui.select.up") return data === "\x1b[A";
+        if (action === "tui.select.down") return data === "\x1b[B";
+        if (action === "tui.select.confirm") return data === "\r";
+        return false;
+      },
+    } as unknown as ConstructorParameters<typeof AntigravityDashboardComponent>[3];
+
+    const component = new AntigravityDashboardComponent(
+      [
+        {
+          index: 1,
+          accountId: "alice@example.com",
+          email: "alice@example.com",
+          shortLabel: "alice",
+          active: true,
+        },
+        {
+          index: 2,
+          accountId: "bob@example.com",
+          email: "bob@example.com",
+          shortLabel: "bob",
+          active: false,
+        },
+      ],
+      0,
+      plainTheme,
+      kb,
+      () => {},
+      { initialTab: "accounts" },
+    );
+
+    const initialOut = component.render(120).join("\n");
+    expect(initialOut).toContain("Routing: sticky-failover (default)");
+    expect(initialOut).toContain("m Routing");
+    expect(initialOut).not.toContain("[active-only]");
+    expect(initialOut).not.toContain("[pool]");
+
+    // Open 'm' picker and verify Esc cancels cleanly without modifying store.
+    component.handleInput("m");
+    const scopeOut = component.render(120).join("\n");
+    expect(scopeOut).toContain("Step 1/2 · Choose scope:");
+    expect(scopeOut).toContain("Selected account (alice)");
+    expect(scopeOut).toContain("All accounts (global, clears overrides)");
+    component.handleInput("\x1b");
+    expect(component.render(120).join("\n")).not.toContain("Step 1/2");
+
+    // Set per-account override on selected account alice -> active-only.
+    component.handleInput("m");
+    component.handleInput("\r"); // Selected account (alice) -> Step 2
+    const modeStepOut = component.render(120).join("\n");
+    expect(modeStepOut).toContain("Step 2/2 · Choose routing mode:");
+    expect(modeStepOut).not.toContain("Inherit global"); // no override yet
+    component.handleInput("\x1b[B"); // move to active-only
+    component.handleInput("\r");
+
+    const afterAliceOverride = component.render(120).join("\n");
+    expect(afterAliceOverride).toContain("Routing: active-only (account override · global: sticky-failover)");
+    expect(afterAliceOverride).toContain("[active-only]");
+    expect(afterAliceOverride).not.toContain("[pool]");
+    expect(listAccountRoutingOverrides()).toEqual({ "alice@example.com": "active-only" });
+
+    // Switch down to bob, set bob -> pool, inspect badges & 4 Doctor readout (redacted email).
+    component.handleInput("j");
+    component.handleInput("m");
+    component.handleInput("\r"); // Selected account (bob)
+    component.handleInput("\x1b[B");
+    component.handleInput("\x1b[B"); // pool
+    component.handleInput("\r");
+
+    const afterBobOverride = component.render(120).join("\n");
+    expect(afterBobOverride).toContain("[active-only]");
+    expect(afterBobOverride).toContain("[pool]");
+    expect(listAccountRoutingOverrides()).toEqual({
+      "alice@example.com": "active-only",
+      "bob@example.com": "pool",
+    });
+
+    // Check 4 Doctor tab readout and formatDoctorReport output
+    component.handleInput("4");
+    const doctorTabOut = component.render(120).join("\n");
+    expect(doctorTabOut).toContain("Routing");
+    expect(doctorTabOut).toContain("active-only (account), maxStickyHops=2, overrides=2");
+    expect(doctorTabOut).not.toContain("alice@example.com");
+    expect(doctorTabOut).not.toContain("bob@example.com");
+    const docSnapshot = buildDoctorSnapshot();
+    expect(formatDoctorTab(docSnapshot)).toContain("active-only (account), maxStickyHops=2, overrides=2");
+    const docReport = formatDoctorReport(docSnapshot);
+    expect(docReport).toContain("routingMode=active-only");
+    expect(docReport).toContain("routingSource=account");
+    expect(docReport).toContain("maxStickyHops=2");
+    expect(docReport).toContain("routingOverrides=2");
+    expect(docReport).not.toContain("alice@example.com");
+
+    // On alice again: Inherit global appears and clears only alice's override.
+    component.handleInput("1");
+    component.handleInput("k"); // alice
+    component.handleInput("m");
+    component.handleInput("\r"); // Selected account (alice)
+    const inheritMenu = component.render(120).join("\n");
+    expect(inheritMenu).toContain("Inherit global (sticky-failover)");
+    component.handleInput("\x1b[B"); // pool
+    component.handleInput("\x1b[B"); // Inherit global
+    component.handleInput("\r");
+    expect(listAccountRoutingOverrides()).toEqual({ "bob@example.com": "pool" });
+    expect(component.render(120).join("\n")).toContain("Routing: sticky-failover (default)");
+
+    // All accounts (global, clears overrides) -> pool clears bob's override too.
+    component.handleInput("m");
+    component.handleInput("\x1b[B"); // All accounts (global, clears overrides)
+    component.handleInput("\r");
+    component.handleInput("\x1b[B"); // pool (default was sticky-failover -> active-only -> pool)
+    component.handleInput("\x1b[B");
+    component.handleInput("\r");
+    expect(listAccountRoutingOverrides()).toEqual({});
+    const afterGlobalPool = component.render(120).join("\n");
+    expect(afterGlobalPool).toContain("Routing: pool (global)");
+    expect(afterGlobalPool).not.toContain("[pool]");
+
+    // Env var precedence notice in picker and status toast, while still persisting locally.
+    process.env.ANTIGRAVITY_ACCOUNT_ROUTING = "active-only";
+    component.handleInput("m");
+    const envPickerOut = component.render(120).join("\n");
+    expect(envPickerOut).toContain("ANTIGRAVITY_ACCOUNT_ROUTING=active-only overrides saved config");
+    component.handleInput("\x1b[B"); // All accounts
+    component.handleInput("\r");
+    component.handleInput("\x1b[A");
+    component.handleInput("\x1b[A"); // sticky-failover
+    component.handleInput("\r");
+    const afterEnvSaveOut = component.render(120).join("\n");
+    expect(afterEnvSaveOut).toContain("takes precedence until unset");
+    expect(afterEnvSaveOut).toContain("Routing: active-only (env override)");
+    const savedOnDisk = JSON.parse(readFileSync(join(dir, "pi-antigravity.json"), "utf8")) as {
+      accountRouting?: string;
+    };
+    expect(savedOnDisk.accountRouting).toBe("sticky-failover");
+    delete process.env.ANTIGRAVITY_ACCOUNT_ROUTING;
+
+    // Zero OAuth refreshes or provider HTTP calls across all TUI routing actions.
+    expect(oauthCount).toBe(0);
+    expect(transportCount).toBe(0);
+
+    // Headless / RPC dashboard Configure routing mode flow
+    const validRpcDir = seedAccountsStore(
+      [
+        { id: "alice@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "bob@example.com", access: "expired-b", refresh: "ref-b", expires: 0 },
+      ],
+      "alice@example.com",
+    );
+    oauthCount = 0;
+    transportCount = 0;
+    _setAgyTransport(async (url) => {
+      transportCount++;
+      if (url.endsWith(":loadCodeAssist")) {
+        return Response.json({ cloudaicompanionProject: "aicode-consumers" });
+      }
+      if (url.endsWith(":retrieveUserQuotaSummary")) {
+        return Response.json({ groups: [] });
+      }
+      if (url.endsWith(":fetchAvailableModels")) {
+        return Response.json({ models: {} });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const selectPrompts: string[] = [];
+    const notifications: string[] = [];
+    const rpcReplies = ["Configure routing mode", "2. bob", "active-only"];
+    const rpcCtx = {
+      hasUI: true,
+      mode: "rpc",
+      ui: {
+        notify: (msg: string) => {
+          notifications.push(msg);
+        },
+        select: async (title: string, options: string[]) => {
+          selectPrompts.push(`${title}: ${options.join(" | ")}`);
+          return rpcReplies.shift();
+        },
+      },
+    } as unknown as Parameters<typeof runAccountsDashboard>[0];
+
+    await runAccountsDashboard(rpcCtx);
+    expect(oauthCount).toBe(0);
+    expect(selectPrompts.some((p) => p.includes("Configure routing mode"))).toBe(true);
+    expect(listAccountRoutingOverrides()).toEqual({ "bob@example.com": "active-only" });
+    expect(notifications.some((n) => n.includes("Routing override for bob set to active-only"))).toBe(
+      true,
+    );
+    expect(
+      JSON.parse(readFileSync(join(validRpcDir, "pi-antigravity.json"), "utf8")).activeAccountId,
+    ).toBe("alice@example.com");
+
+    // Second headless run can apply All accounts (global, clears overrides) -> pool
+    const rpcRepliesGlobal = [
+      "Configure routing mode",
+      "All accounts (global, clears overrides)",
+      "pool",
+    ];
+    await runAccountsDashboard({
+      hasUI: true,
+      mode: "rpc",
+      ui: {
+        notify: (msg: string) => notifications.push(msg),
+        select: async (_title: string) => rpcRepliesGlobal.shift(),
+      },
+    } as unknown as Parameters<typeof runAccountsDashboard>[0]);
+    expect(listAccountRoutingOverrides()).toEqual({});
+    expect(resolveAccountRouting("alice@example.com").mode).toBe("pool");
+    expect(oauthCount).toBe(0);
+  });
 });

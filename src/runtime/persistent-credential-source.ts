@@ -141,14 +141,14 @@ export class PersistentCredentialSource implements CredentialSource {
     excludedTokens: ReadonlySet<string>,
     preferredAccountId?: string,
   ): Promise<AntigravityApiKey> {
-    const mode = resolveAccountRoutingMode();
-    const isPool = mode === "pool";
     let accounts = loadAccountStore(true);
     if (!Object.keys(accounts.accounts).length) {
       // Import the legacy auth-only case once; health updates never activate an account.
       syncCurrentAuth();
       accounts = loadAccountStore(true);
     }
+    const mode = resolveAccountRoutingMode(accounts.activeAccountId);
+    const isPool = mode === "pool";
     const refreshExcluded = new Set<string>();
     let consecutiveTransient = 0;
     let lastRefreshError: OAuthRefreshError | undefined;
@@ -211,10 +211,14 @@ export class PersistentCredentialSource implements CredentialSource {
         // Record a health cooldown so other concurrent requests also skip this account.
         this.recordRefreshFailure(chosen.scope, refreshErr);
         // Active-only and transient OAuth failures stay pinned without waking idle accounts.
-        if (mode === "active-only" || (mode === "sticky-failover" && refreshErr.retryable)) {
+        const effectiveMode = resolveAccountRoutingMode(chosen.account.accountId);
+        if (
+          effectiveMode === "active-only" ||
+          (effectiveMode === "sticky-failover" && refreshErr.retryable)
+        ) {
           throw refreshErr;
         }
-        if (mode === "sticky-failover") {
+        if (effectiveMode === "sticky-failover") {
           const rolled = await this.performStickyRollover(
             chosen.account.accountId,
             new Set([...this.triedIds, ...refreshExcluded]),
@@ -241,7 +245,7 @@ export class PersistentCredentialSource implements CredentialSource {
   }
 
   async rotate(excluded: ReadonlySet<string>): Promise<AntigravityApiKey | undefined> {
-    const mode = resolveAccountRoutingMode();
+    const mode = resolveAccountRoutingMode(this.accountId);
     if (mode === "pool") return this.select(excluded);
     if (mode === "active-only") return undefined;
     if (!this.rolloverEligible || !this.accountId) return undefined;
@@ -262,7 +266,7 @@ export class PersistentCredentialSource implements CredentialSource {
       this.rolloverEligible = false;
       return false;
     }
-    const mode = resolveAccountRoutingMode();
+    const mode = resolveAccountRoutingMode(this.accountId);
     const failure = classifyHealthFailure({ ...observation, now: this.now() });
     if (this.selection) {
       this.selection.lastFailureClass = failure.status;

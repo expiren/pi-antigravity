@@ -17,6 +17,7 @@ import {
 import { isRecord } from "../utils/util.js";
 import { safeError } from "../utils/security.js";
 import { antigravityFetch } from "../utils/http.js";
+import type { AccountRoutingMode, ResolvedAccountRouting } from "../settings.js";
 import type {
   AccountUsage,
   ApiErrorBody,
@@ -368,6 +369,7 @@ export type DashboardAccountRow = {
   email?: string;
   shortLabel: string;
   active: boolean;
+  routingOverride?: AccountRoutingMode;
   loading?: boolean;
   usage?: AccountUsage;
   error?: string;
@@ -733,11 +735,13 @@ export function renderAccountDashboardLines(
   const claudeLabel = colorizer.modelName("Claude  ");
 
   const activeBadge = row.active ? `  ${colorizer.activeMarker("● active")}` : "";
+  const overrideBadge = row.routingOverride ? `  ${colorizer.dim(`[${row.routingOverride}]`)}` : "";
+  const rowBadges = `${activeBadge}${overrideBadge}`;
 
   if (row.loading) {
     const loadingText = colorizer.dim("[   fetching quota...    ]");
     return [
-      `${line1Prefix}${geminiLabel}${loadingText}${activeBadge}`,
+      `${line1Prefix}${geminiLabel}${loadingText}${rowBadges}`,
       `${line2Prefix}${claudeLabel}${loadingText}`,
     ];
   }
@@ -745,7 +749,7 @@ export function renderAccountDashboardLines(
   if (row.error) {
     const errText = colorizer.countdown(`[ ${oneLine(row.error, 36)} ]`, true);
     return [
-      `${line1Prefix}${geminiLabel}${errText}${activeBadge}`,
+      `${line1Prefix}${geminiLabel}${errText}${rowBadges}`,
       `${line2Prefix}${claudeLabel}${colorizer.dim("[                      ]")}`,
     ];
   }
@@ -753,7 +757,7 @@ export function renderAccountDashboardLines(
   if (!row.usage) {
     const idleText = colorizer.dim("[   idle (not loaded)    ]");
     return [
-      `${line1Prefix}${geminiLabel}${idleText}${activeBadge}`,
+      `${line1Prefix}${geminiLabel}${idleText}${rowBadges}`,
       `${line2Prefix}${claudeLabel}${colorizer.dim("[                      ]")}`,
     ];
   }
@@ -764,9 +768,26 @@ export function renderAccountDashboardLines(
   const c5h = renderQuotaCell("5h", quotas.claude.shortWindow, colorizer, now);
   const cWk = renderQuotaCell("week", quotas.claude.weeklyWindow, colorizer, now);
 
-  const line1 = `${line1Prefix}${geminiLabel}${g5h}   ${gWk}${activeBadge}`;
+  const line1 = `${line1Prefix}${geminiLabel}${g5h}   ${gWk}${rowBadges}`;
   const line2 = `${line2Prefix}${claudeLabel}${c5h}   ${cWk}`;
   return [line1, line2];
+}
+
+export function formatAccountRoutingLine(
+  routing: ResolvedAccountRouting,
+  colorizer: DashboardColorizer = plainDashboardColorizer,
+): string {
+  let sourceDetail: string;
+  if (routing.source === "env") {
+    sourceDetail = "env override";
+  } else if (routing.source === "account") {
+    sourceDetail = `account override · global: ${routing.globalMode}`;
+  } else if (routing.source === "global") {
+    sourceDetail = "global";
+  } else {
+    sourceDetail = "default";
+  }
+  return `${colorizer.dim("Routing:")} ${colorizer.activeMarker(routing.mode)} ${colorizer.dim(`(${sourceDetail})`)}`;
 }
 
 export function formatAccountsDashboard(
@@ -774,12 +795,17 @@ export function formatAccountsDashboard(
   options?: {
     selectedIndex?: number;
     colorizer?: DashboardColorizer;
+    routing?: ResolvedAccountRouting;
     now?: number;
   },
 ): string {
   const lines: string[] = [];
   const colorizer = options?.colorizer || plainDashboardColorizer;
   const now = options?.now || Date.now();
+
+  if (options?.routing) {
+    lines.push(formatAccountRoutingLine(options.routing, colorizer));
+  }
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
