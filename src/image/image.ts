@@ -16,28 +16,42 @@ import {
 import { antigravityRequestEnvelope, sanitizeText } from "../utils/util.js";
 
 export const DEFAULT_IMAGE_MODEL = "gemini-nano-banana-3";
+export const DEFAULT_IMAGE_SIZE = "2K";
+export const IMAGE_8K_TIMEOUT_MS = 360_000;
+
 export const IMAGE_ASPECT_RATIOS = [
   "1:1",
-  "2:3",
-  "3:2",
-  "3:4",
-  "4:3",
-  "4:5",
-  "5:4",
   "9:16",
   "16:9",
+  "3:4",
+  "4:3",
+  "3:2",
+  "2:3",
+  "5:4",
+  "4:5",
   "21:9",
+  "4:1",
+  "1:4",
+  "8:1",
+  "1:8",
 ] as const;
 export type ImageAspectRatio = (typeof IMAGE_ASPECT_RATIOS)[number];
+export const IMAGE_ASPECT_RATIO_OPTIONS = ["auto", ...IMAGE_ASPECT_RATIOS] as const;
+export type ImageAspectRatioOption = (typeof IMAGE_ASPECT_RATIO_OPTIONS)[number];
+const NANO_BANANA_3_ONLY_ASPECT_RATIOS = new Set<ImageAspectRatio>(["4:1", "1:4", "8:1", "1:8"]);
 
-export const IMAGE_SIZE_TIERS = ["1K", "2K", "4K"] as const;
+export const IMAGE_SIZE_TIERS = ["1K", "2K", "4K", "8K"] as const;
 export type ImageSizeTier = (typeof IMAGE_SIZE_TIERS)[number];
+export const IMAGE_SIZE_OPTIONS = ["auto", ...IMAGE_SIZE_TIERS] as const;
+export type ImageSizeOption = (typeof IMAGE_SIZE_OPTIONS)[number];
 
 export const IMAGE_THINKING_LEVELS = ["MINIMAL", "MEDIUM", "HIGH"] as const;
 export type ImageThinkingLevel = (typeof IMAGE_THINKING_LEVELS)[number];
 
 export const IMAGE_BACKGROUND_MODES = ["AUTO", "TRANSPARENT", "OPAQUE"] as const;
 export type ImageBackgroundMode = (typeof IMAGE_BACKGROUND_MODES)[number];
+export const IMAGE_BACKGROUND_OPTIONS = ["auto", "transparent", "opaque"] as const;
+export type ImageBackgroundOption = (typeof IMAGE_BACKGROUND_OPTIONS)[number];
 
 /**
  * Tool-only preference order, seeded from the image catalog so the two lists
@@ -64,7 +78,11 @@ export type ImageGenerateRequest = {
     systemInstruction: { role: "user"; parts: Array<{ text: string }> };
     labels: Record<string, string>;
     generationConfig: {
-      imageConfig: { aspectRatio: string; imageSize?: string; background?: ImageBackgroundMode };
+      imageConfig?: {
+        aspectRatio?: ImageAspectRatio;
+        imageSize?: ImageSizeTier;
+        background?: Exclude<ImageBackgroundMode, "AUTO">;
+      };
       candidateCount: number;
       thinkingConfig?: {
         thinkingLevel: ImageThinkingLevel;
@@ -94,14 +112,43 @@ export function assertSafeImageModel(modelId: string): string {
   return id;
 }
 
-export function assertSafeAspectRatio(ratio: string): ImageAspectRatio {
+export function assertSafeAspectRatio(ratio: string): ImageAspectRatioOption {
   const value = ratio.trim();
+  if (/^auto$/i.test(value)) return "auto";
   for (const allowed of IMAGE_ASPECT_RATIOS) {
     if (allowed === value) return allowed;
   }
   throw new Error(
-    `Unsupported aspect ratio: ${value}. Use one of ${IMAGE_ASPECT_RATIOS.join(", ")}.`,
+    `Unsupported aspect ratio: ${value}. Use auto or one of ${IMAGE_ASPECT_RATIOS.join(", ")}.`,
   );
+}
+
+export function normalizeAspectRatio(ratio?: string): ImageAspectRatio | undefined {
+  if (ratio === undefined) return undefined;
+  const trimmed = ratio.trim();
+  if (!trimmed) return undefined;
+  const validated = assertSafeAspectRatio(trimmed);
+  return validated === "auto" ? undefined : validated;
+}
+
+export function assertSafeImageSize(size: string): ImageSizeOption {
+  const trimmed = size.trim();
+  if (/^auto$/i.test(trimmed)) return "auto";
+  const upper = trimmed.toUpperCase();
+  for (const allowed of IMAGE_SIZE_TIERS) {
+    if (allowed === upper) return allowed;
+  }
+  throw new Error(
+    `Unsupported image size: ${trimmed}. Use auto or one of ${IMAGE_SIZE_TIERS.join(", ")}.`,
+  );
+}
+
+export function normalizeImageSize(size?: string): ImageSizeTier | undefined {
+  if (size === undefined) return undefined;
+  const trimmed = size.trim();
+  if (!trimmed) return undefined;
+  const validated = assertSafeImageSize(trimmed);
+  return validated === "auto" ? undefined : validated;
 }
 
 function assertSafeEnum<T extends string>(value: string, allowed: readonly T[], label: string): T {
@@ -161,23 +208,43 @@ export function inlineImageData(
 
 function imageRequestBody(
   prompt: string,
-  aspectRatio: string,
+  aspectRatio: string | undefined,
   images: Array<{ data: string; mimeType: string }>,
   imageSize?: string,
   thinkingLevel?: string,
   model?: string,
   background?: string,
 ): Omit<ImageGenerateRequest["request"], "labels" | "sessionId"> {
+  const normalizedAspectRatio = normalizeAspectRatio(aspectRatio);
+  const normalizedImageSize = normalizeImageSize(imageSize);
   const normalizedThinkingLevel =
     thinkingLevel !== undefined ? assertSafeThinkingLevel(thinkingLevel) : undefined;
   const normalizedBackground =
     background !== undefined ? assertSafeBackgroundMode(background) : undefined;
   const isNanoBanana3 = model === DEFAULT_IMAGE_MODEL;
-  // Live v1internal probes show gemini-nano-banana-3 honors thinkingConfig and
-  // imageConfig.background, while fallback models (such as gemini-3.1-flash-image)
-  // may reject them.
+  // Live v1internal probes show gemini-nano-banana-3 supports 8K, extreme 4:1/1:4/8:1/1:8
+  // ratios, thinkingConfig, and imageConfig.background, while fallback models (such as
+  // gemini-3.1-flash-image) reject or fail on them.
+  const effectiveAspectRatio =
+    normalizedAspectRatio &&
+    (isNanoBanana3 || !NANO_BANANA_3_ONLY_ASPECT_RATIOS.has(normalizedAspectRatio))
+      ? normalizedAspectRatio
+      : undefined;
+  const effectiveImageSize: ImageSizeTier | undefined =
+    normalizedImageSize === "8K" && !isNanoBanana3 ? "4K" : normalizedImageSize;
+  const effectiveBackground =
+    normalizedBackground !== undefined && normalizedBackground !== "AUTO" && isNanoBanana3
+      ? normalizedBackground
+      : undefined;
   const applyThinkingConfig = normalizedThinkingLevel !== undefined && isNanoBanana3;
-  const applyBackground = normalizedBackground !== undefined && isNanoBanana3;
+  const imageConfig: NonNullable<
+    ImageGenerateRequest["request"]["generationConfig"]["imageConfig"]
+  > = {
+    ...(effectiveAspectRatio ? { aspectRatio: effectiveAspectRatio } : {}),
+    ...(effectiveImageSize ? { imageSize: effectiveImageSize } : {}),
+    ...(effectiveBackground ? { background: effectiveBackground } : {}),
+  };
+  const hasImageConfig = Object.keys(imageConfig).length > 0;
   const parts: ImageRequestPart[] = [];
   for (const image of images) {
     parts.push({ inlineData: inlineImageData(image.data, image.mimeType) });
@@ -190,11 +257,7 @@ function imageRequestBody(
       parts: [{ text: IMAGE_SYSTEM_INSTRUCTION }],
     },
     generationConfig: {
-      imageConfig: {
-        aspectRatio,
-        ...(imageSize ? { imageSize } : {}),
-        ...(applyBackground ? { background: normalizedBackground } : {}),
-      },
+      ...(hasImageConfig ? { imageConfig } : {}),
       candidateCount: 1,
       ...(applyThinkingConfig
         ? {
@@ -212,7 +275,7 @@ export function buildImageGenerateRequest(
   prompt: string,
   model: string,
   projectId: string,
-  aspectRatio: string,
+  aspectRatio?: string,
   images: Array<{ data: string; mimeType: string }> = [],
   imageSize?: string,
   thinkingLevel?: string,
@@ -299,6 +362,7 @@ export type ImageRequestResult =
       text: string[];
       model: string;
       modelVersion?: string;
+      imageSize?: ImageSizeTier;
     }
   | { ok: false; aborted: boolean; message: string };
 
@@ -343,12 +407,12 @@ function imagesFromChunks(chunks: StreamGenerateChunk[]): {
 function aspectRatioFromMetadata(
   metadata: Record<string, unknown> | undefined,
   explicit?: string,
-): { ok: true; ratio: ImageAspectRatio } | { ok: false; message: string } {
+): { ok: true; ratio: ImageAspectRatio | undefined } | { ok: false; message: string } {
   const raw = explicit ?? metadata?.aspectRatio;
-  if (raw === undefined || raw === "") return { ok: true, ratio: "1:1" };
+  if (raw === undefined) return { ok: true, ratio: undefined };
   if (typeof raw !== "string") return { ok: false, message: "aspectRatio must be a string." };
   try {
-    return { ok: true, ratio: assertSafeAspectRatio(raw) };
+    return { ok: true, ratio: normalizeAspectRatio(raw) };
   } catch (error) {
     return {
       ok: false,
@@ -411,6 +475,24 @@ export async function requestAntigravityImage(options: {
   const ratio = aspectRatioFromMetadata(undefined, options.aspectRatio);
   if (!ratio.ok) return { ok: false, aborted: false, message: ratio.message };
 
+  let normalizedSize: ImageSizeTier | undefined;
+  if (options.imageSize !== undefined) {
+    if (typeof options.imageSize !== "string") {
+      return { ok: false, aborted: false, message: "imageSize must be a string." };
+    }
+    try {
+      normalizedSize = normalizeImageSize(
+        options.imageSize === "" ? "invalid-empty" : options.imageSize,
+      );
+    } catch (error) {
+      return {
+        ok: false,
+        aborted: false,
+        message: error instanceof Error ? error.message : "Unsupported image size.",
+      };
+    }
+  }
+
   const thinking = validateOptionalEnum(
     options.thinkingLevel,
     "thinkingLevel",
@@ -425,18 +507,28 @@ export async function requestAntigravityImage(options: {
   );
   if (!background.ok) return { ok: false, aborted: false, message: background.message };
 
+  const requestBody = imageRequestBody(
+    prompt,
+    ratio.ratio,
+    options.images ?? [],
+    normalizedSize,
+    thinking.value,
+    model,
+    background.value,
+  );
+  const appliedImageSize = requestBody.generationConfig.imageConfig?.imageSize;
   const streamed = await streamGenerateContent({
     apiKey: options.apiKey,
     model,
-    request: imageRequestBody(
-      prompt,
-      ratio.ratio,
-      options.images ?? [],
-      options.imageSize,
-      thinking.value,
-      model,
-      background.value,
-    ),
+    request: requestBody,
+    ...(appliedImageSize === "8K"
+      ? {
+          transportOptions: {
+            timeoutMs: IMAGE_8K_TIMEOUT_MS,
+            idleTimeoutMs: IMAGE_8K_TIMEOUT_MS,
+          },
+        }
+      : {}),
     signal: options.signal,
   });
   if (!streamed.ok) {
@@ -456,6 +548,7 @@ export async function requestAntigravityImage(options: {
     text: parsed.text,
     model: streamed.model,
     ...(parsed.modelVersion ? { modelVersion: parsed.modelVersion } : {}),
+    ...(appliedImageSize ? { imageSize: appliedImageSize } : {}),
   };
 }
 

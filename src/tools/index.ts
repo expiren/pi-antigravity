@@ -4,19 +4,23 @@ import { AnalyzeFileSchema, executeAnalyzeFile } from "../files/index.js";
 import { PersistentCredentialSource } from "../runtime/persistent-credential-source.js";
 import { loadAntigravitySettings, updateAntigravitySettings } from "../settings.js";
 import {
+  assertSafeAspectRatio,
   assertSafeBackgroundMode,
+  assertSafeImageSize,
   assertSafeThinkingLevel,
   DEFAULT_IMAGE_MODEL,
+  DEFAULT_IMAGE_SIZE,
   imageModelCandidates,
   requestAntigravityImage,
   resolveImageSavePath,
   saveGeneratedImages,
-  IMAGE_ASPECT_RATIOS,
+  IMAGE_ASPECT_RATIO_OPTIONS,
   IMAGE_BACKGROUND_MODES,
-  IMAGE_SIZE_TIERS,
+  IMAGE_SIZE_OPTIONS,
   IMAGE_THINKING_LEVELS,
   type GeneratedImage,
   type ImageBackgroundMode,
+  type ImageSizeTier,
   type ImageThinkingLevel,
 } from "../image/index.js";
 import {
@@ -176,6 +180,7 @@ type PreferredImage = {
   model: string;
   modelVersion?: string;
   requestedModel: string;
+  imageSize?: ImageSizeTier;
   thinkingLevel?: ImageThinkingLevel;
   background?: ImageBackgroundMode;
 };
@@ -201,6 +206,10 @@ async function generateWithPreference(options: {
 }): Promise<PreferredImage> {
   const candidates = imageModelCandidates(options.model);
   const requestedModel = candidates[0] ?? DEFAULT_IMAGE_MODEL;
+  const aspectRatio =
+    options.aspectRatio !== undefined ? assertSafeAspectRatio(options.aspectRatio) : undefined;
+  const imageSize =
+    options.imageSize !== undefined ? assertSafeImageSize(options.imageSize) : DEFAULT_IMAGE_SIZE;
   const thinkingLevel =
     options.thinkingLevel !== undefined
       ? assertSafeThinkingLevel(options.thinkingLevel)
@@ -229,8 +238,8 @@ async function generateWithPreference(options: {
           apiKey,
           model: id,
           prompt: options.prompt,
-          aspectRatio: options.aspectRatio,
-          imageSize: options.imageSize,
+          aspectRatio,
+          imageSize,
           thinkingLevel,
           background,
           images: options.images,
@@ -244,8 +253,11 @@ async function generateWithPreference(options: {
             model: attempted.model,
             ...(attempted.modelVersion ? { modelVersion: attempted.modelVersion } : {}),
             requestedModel,
+            ...(attempted.imageSize ? { imageSize: attempted.imageSize } : {}),
             ...(thinkingLevel && attempted.model === DEFAULT_IMAGE_MODEL ? { thinkingLevel } : {}),
-            ...(background && attempted.model === DEFAULT_IMAGE_MODEL ? { background } : {}),
+            ...(background && background !== "AUTO" && attempted.model === DEFAULT_IMAGE_MODEL
+              ? { background }
+              : {}),
           };
         }
         if (attempted.aborted) throw new Error("Request was aborted");
@@ -339,11 +351,16 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
     ],
     parameters: Type.Object({
       prompt: Type.String({ description: "Image description." }),
-      aspectRatio: Type.Optional(StringEnum(IMAGE_ASPECT_RATIOS)),
-      imageSize: Type.Optional(
-        StringEnum(IMAGE_SIZE_TIERS, {
+      aspectRatio: Type.Optional(
+        StringEnum(IMAGE_ASPECT_RATIO_OPTIONS, {
           description:
-            "Output resolution tier ('1K', '2K', '4K'). Use '4K' for ultra-high resolution.",
+            "Output aspect ratio ('auto' default lets the model decide; fixed ratios: 1:1, 9:16, 16:9, 3:4, 4:3, 3:2, 2:3, 5:4, 4:5, 21:9, 4:1, 1:4, 8:1, 1:8).",
+        }),
+      ),
+      imageSize: Type.Optional(
+        StringEnum(IMAGE_SIZE_OPTIONS, {
+          description:
+            "Output resolution tier ('2K' default, 'auto' lets the model decide, '1K', '2K', '4K', or '8K' on Nano Banana 3).",
         }),
       ),
       thinkingLevel: Type.Optional(
@@ -355,7 +372,7 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
       background: Type.Optional(
         StringEnum(IMAGE_BACKGROUND_MODES, {
           description:
-            "Background mode ('AUTO', 'TRANSPARENT' for 4-channel RGBA PNGs with alpha transparency, or 'OPAQUE').",
+            "Background mode ('AUTO' default, 'TRANSPARENT' for 4-channel RGBA PNGs with alpha transparency, or 'OPAQUE'; accepts auto/transparent/opaque).",
         }),
       ),
       referenceImages: Type.Optional(
@@ -382,6 +399,10 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
       if (!hostKey) throw new Error(NO_CREDENTIALS);
       // Resolve the runtime model for the credential source from the first image candidate.
       const runtimeModel = imageModelCandidates(params.model)[0] ?? DEFAULT_IMAGE_MODEL;
+      const aspectRatio =
+        params.aspectRatio !== undefined ? assertSafeAspectRatio(params.aspectRatio) : undefined;
+      const imageSize =
+        params.imageSize !== undefined ? assertSafeImageSize(params.imageSize) : DEFAULT_IMAGE_SIZE;
       const thinkingLevel =
         params.thinkingLevel !== undefined
           ? assertSafeThinkingLevel(params.thinkingLevel)
@@ -413,8 +434,8 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
       const result = await generateWithPreference({
         credentialSource,
         prompt: params.prompt,
-        aspectRatio: params.aspectRatio,
-        imageSize: params.imageSize,
+        aspectRatio,
+        imageSize,
         thinkingLevel,
         background,
         images: images.length ? images : undefined,
@@ -428,6 +449,7 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
         ...(result.model !== result.requestedModel
           ? [`fallback from ${result.requestedModel}`]
           : []),
+        ...(result.imageSize ? [`imageSize: ${result.imageSize}`] : []),
         ...(result.thinkingLevel ? [`thinkingLevel: ${result.thinkingLevel}`] : []),
         ...(result.background ? [`background: ${result.background}`] : []),
       ].join(", ");
@@ -445,6 +467,7 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
           ...(result.model !== result.requestedModel
             ? { fallbackFrom: result.requestedModel }
             : {}),
+          ...(result.imageSize ? { imageSize: result.imageSize } : {}),
           ...(result.thinkingLevel ? { thinkingLevel: result.thinkingLevel } : {}),
           ...(result.background ? { background: result.background } : {}),
           savedPaths,

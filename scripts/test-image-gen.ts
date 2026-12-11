@@ -1,18 +1,25 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { _setAgyTransport } from "../src/client/agy-transport.js";
 import { streamGenerateContent } from "../src/client/stream-generate.js";
 import {
   assertSafeAspectRatio,
   assertSafeBackgroundMode,
   assertSafeImageModel,
+  assertSafeImageSize,
   assertSafeThinkingLevel,
   buildImageGenerateRequest,
   DEFAULT_IMAGE_MODEL,
+  DEFAULT_IMAGE_SIZE,
   generateAntigravityImages,
   imageModelCandidates,
+  IMAGE_8K_TIMEOUT_MS,
+  IMAGE_ASPECT_RATIO_OPTIONS,
+  IMAGE_ASPECT_RATIOS,
   IMAGE_BACKGROUND_MODES,
+  IMAGE_SIZE_OPTIONS,
   IMAGE_SIZE_TIERS,
   IMAGE_THINKING_LEVELS,
   inlineImageData,
@@ -75,7 +82,31 @@ async function main() {
     // expected
   }
 
-  assert(assertSafeAspectRatio("16:9") === "16:9", "allow 16:9");
+  assert(IMAGE_ASPECT_RATIOS.length === 14, `expected 14 fixed aspect ratios, got ${IMAGE_ASPECT_RATIOS.length}`);
+  assert(
+    IMAGE_ASPECT_RATIO_OPTIONS[0] === "auto" && IMAGE_ASPECT_RATIO_OPTIONS.length === 15,
+    "IMAGE_ASPECT_RATIO_OPTIONS includes auto plus all 14 ratios",
+  );
+  for (const ratio of [
+    "1:1",
+    "9:16",
+    "16:9",
+    "3:4",
+    "4:3",
+    "3:2",
+    "2:3",
+    "5:4",
+    "4:5",
+    "21:9",
+    "4:1",
+    "1:4",
+    "8:1",
+    "1:8",
+  ]) {
+    assert(assertSafeAspectRatio(ratio) === ratio, `allow ${ratio}`);
+  }
+  assert(assertSafeAspectRatio("auto") === "auto", "allow lowercase auto aspectRatio");
+  assert(assertSafeAspectRatio("  AUTO ") === "auto", "normalize AUTO aspectRatio");
   try {
     assertSafeAspectRatio("99:1");
     fail("expected bad ratio to throw");
@@ -86,9 +117,27 @@ async function main() {
   const req = buildImageGenerateRequest("a lighthouse", "gemini-3-pro-image", "proj-1", "16:9");
   assert(req.model === "gemini-3-pro-image", "request model");
   assert(req.project === "proj-1", "request project");
-  assert(req.request.generationConfig.imageConfig.aspectRatio === "16:9", "aspect ratio");
+  assert(req.request.generationConfig.imageConfig?.aspectRatio === "16:9", "aspect ratio");
   assert(req.request.contents[0]?.parts[0]?.text === "a lighthouse", "prompt text is sole part when no images");
   assert(/^agent\//.test(req.requestId), "agent request id");
+
+  const reqAutoAll = buildImageGenerateRequest(
+    "freeform scene",
+    "gemini-nano-banana-3",
+    "proj-1",
+    "auto",
+    [],
+    "auto",
+    undefined,
+    "auto",
+  );
+  assert(
+    !("imageConfig" in reqAutoAll.request.generationConfig),
+    "generationConfig omits imageConfig when aspectRatio, imageSize, and background are auto/omitted",
+  );
+
+  const reqNanoWide = buildImageGenerateRequest("banner", "gemini-nano-banana-3", "proj-1", "8:1");
+  assert(reqNanoWide.request.generationConfig.imageConfig?.aspectRatio === "8:1", "nano banana 3 keeps 8:1");
 
   const withImage = buildImageGenerateRequest("edit this", "gemini-3-pro-image", "proj-1", "1:1", [
     { data: "data:image/jpeg;base64,/9j/4AAQ", mimeType: "image/png" },
@@ -267,24 +316,56 @@ async function main() {
     globalThis.fetch = originalFetch;
   }
 
-  // ── imageSize support ──
-  assert(IMAGE_SIZE_TIERS.includes("4K"), "IMAGE_SIZE_TIERS includes 4K");
-  assert(IMAGE_SIZE_TIERS.includes("1K"), "IMAGE_SIZE_TIERS includes 1K");
-  assert(IMAGE_SIZE_TIERS.length === 3, "exactly three size tiers");
+  // ── imageSize support (auto, 1K, 2K, 4K, 8K) and fallback guards ──
+  assert(IMAGE_SIZE_TIERS.join(",") === "1K,2K,4K,8K", "IMAGE_SIZE_TIERS has 1K, 2K, 4K, 8K");
+  assert(
+    IMAGE_SIZE_OPTIONS.join(",") === "auto,1K,2K,4K,8K",
+    "IMAGE_SIZE_OPTIONS has auto plus all four size tiers",
+  );
+  assert(DEFAULT_IMAGE_SIZE === "2K", "DEFAULT_IMAGE_SIZE is 2K");
+  assert(assertSafeImageSize("auto") === "auto", "accepts lowercase auto imageSize");
+  assert(assertSafeImageSize(" 8k ") === "8K", "normalizes lowercase 8k to 8K");
+  try {
+    assertSafeImageSize("16K");
+    fail("expected invalid imageSize to throw");
+  } catch (error) {
+    assert(error instanceof Error && /Unsupported image size/.test(error.message), "reject invalid imageSize");
+  }
 
   const req4k = buildImageGenerateRequest("hi-res photo", "gemini-3-pro-image", "proj-1", "16:9", [], "4K");
   assert(
-    req4k.request.generationConfig.imageConfig.imageSize === "4K",
+    req4k.request.generationConfig.imageConfig?.imageSize === "4K",
     "imageSize 4K is set in generationConfig.imageConfig",
   );
   assert(
-    req4k.request.generationConfig.imageConfig.aspectRatio === "16:9",
+    req4k.request.generationConfig.imageConfig?.aspectRatio === "16:9",
     "aspectRatio preserved alongside imageSize",
+  );
+
+  const req8kNano = buildImageGenerateRequest("8k art", "gemini-nano-banana-3", "proj-1", "auto", [], "8k");
+  assert(
+    req8kNano.request.generationConfig.imageConfig?.imageSize === "8K" &&
+      !("aspectRatio" in (req8kNano.request.generationConfig.imageConfig ?? {})),
+    "nano banana 3 sends 8K imageSize and omits auto aspectRatio",
+  );
+
+  const req8kFallback = buildImageGenerateRequest(
+    "8k fallback",
+    "gemini-3.1-flash-image",
+    "proj-1",
+    "8:1",
+    [],
+    "8K",
+  );
+  assert(
+    req8kFallback.request.generationConfig.imageConfig?.imageSize === "4K" &&
+      req8kFallback.request.generationConfig.imageConfig?.aspectRatio === undefined,
+    "gemini-3.1-flash-image clamps 8K -> 4K and omits nano-banana-3-only 8:1 aspect ratio",
   );
 
   const reqNoSize = buildImageGenerateRequest("a cat", "gemini-3-pro-image", "proj-1", "1:1");
   assert(
-    !("imageSize" in reqNoSize.request.generationConfig.imageConfig),
+    !("imageSize" in (reqNoSize.request.generationConfig.imageConfig ?? {})),
     "imageSize omitted when not provided",
   );
 
@@ -299,7 +380,41 @@ async function main() {
   assert("inlineData" in refParts[0]! && refParts[0]!.inlineData.mimeType === "image/png", "first ref is PNG");
   assert("inlineData" in refParts[1]! && refParts[1]!.inlineData.data === "BBBB", "second ref data");
   assert("text" in refParts[2]! && refParts[2]!.text === "edit", "text prompt is last part");
-  assert(withRefs.request.generationConfig.imageConfig.imageSize === "2K", "imageSize 2K in ref request");
+  assert(withRefs.request.generationConfig.imageConfig?.imageSize === "2K", "imageSize 2K in ref request");
+
+  // ── 8K extended transport timeouts and split-chunk SSE parsing ──
+  assert(IMAGE_8K_TIMEOUT_MS >= 300_000, `IMAGE_8K_TIMEOUT_MS >= 300000, got ${IMAGE_8K_TIMEOUT_MS}`);
+  const prevTransportBase = process.env.ANTIGRAVITY_BASE_URL;
+  process.env.ANTIGRAVITY_BASE_URL = "https://daily-cloudcode-pa.googleapis.com";
+  try {
+    const observedTimeouts: Array<{ timeoutMs?: number; idleTimeoutMs?: number }> = [];
+    _setAgyTransport(async (_url, _init, transportOpts) => {
+      observedTimeouts.push({
+        timeoutMs: transportOpts?.timeoutMs,
+        idleTimeoutMs: transportOpts?.idleTimeoutMs,
+      });
+      const sseLine = imageSse(png);
+      return responseFromChunks([sseLine.slice(0, 15), sseLine.slice(15, 35), sseLine.slice(35) + "data: [DONE]\n"]);
+    });
+    const res8k = await requestAntigravityImage({
+      apiKey,
+      model: "gemini-nano-banana-3",
+      prompt: "ultra detail",
+      imageSize: "8k",
+    });
+    assert(res8k.ok && res8k.imageSize === "8K", "8K request succeeds via transport");
+    assert(
+      observedTimeouts[0]?.timeoutMs !== undefined &&
+        observedTimeouts[0].timeoutMs >= 300_000 &&
+        observedTimeouts[0]?.idleTimeoutMs !== undefined &&
+        observedTimeouts[0].idleTimeoutMs >= 300_000,
+      "8K request extends both response-header and idle transport timeouts >= 300s",
+    );
+  } finally {
+    _setAgyTransport(undefined);
+    if (prevTransportBase === undefined) delete process.env.ANTIGRAVITY_BASE_URL;
+    else process.env.ANTIGRAVITY_BASE_URL = prevTransportBase;
+  }
 
   // ── requestAntigravityImage passes imageSize through ──
   try {
@@ -570,15 +685,43 @@ async function main() {
     "transparent",
   );
   assert(
-    nanoTransparentReq.request.generationConfig.imageConfig.background === "TRANSPARENT",
+    nanoTransparentReq.request.generationConfig.imageConfig?.background === "TRANSPARENT",
     "nano banana 3 serializes normalized imageConfig.background",
+  );
+  const nanoOpaqueReq = buildImageGenerateRequest(
+    "solid backdrop",
+    "gemini-nano-banana-3",
+    "proj-1",
+    "1:1",
+    [],
+    "2K",
+    undefined,
+    "opaque",
+  );
+  assert(
+    nanoOpaqueReq.request.generationConfig.imageConfig?.background === "OPAQUE",
+    "nano banana 3 normalizes lowercase opaque to OPAQUE",
+  );
+  const nanoAutoBgReq = buildImageGenerateRequest(
+    "auto backdrop",
+    "gemini-nano-banana-3",
+    "proj-1",
+    "1:1",
+    [],
+    undefined,
+    undefined,
+    "auto",
+  );
+  assert(
+    !("background" in (nanoAutoBgReq.request.generationConfig.imageConfig ?? {})),
+    "nano banana 3 omits imageConfig.background when auto",
   );
   assert(
     !("imageOutputOptions" in nanoTransparentReq.request.generationConfig),
     "generationConfig omits imageOutputOptions",
   );
   assert(
-    !("background" in nanoUnsetThinkingReq.request.generationConfig.imageConfig),
+    !("background" in (nanoUnsetThinkingReq.request.generationConfig.imageConfig ?? {})),
     "imageConfig omits background when unset",
   );
 
@@ -593,7 +736,7 @@ async function main() {
     "TRANSPARENT",
   );
   assert(
-    !("background" in flashBackgroundReq.request.generationConfig.imageConfig),
+    !("background" in (flashBackgroundReq.request.generationConfig.imageConfig ?? {})),
     "imageConfig omits background on gemini-3.1-flash-image fallback model",
   );
 
@@ -645,8 +788,8 @@ async function main() {
       bgBodies[1]?.request as { generationConfig?: { imageConfig?: Record<string, unknown> } }
     )?.generationConfig?.imageConfig;
     assert(
-      flashImageConfig !== undefined && !("background" in flashImageConfig),
-      "requestAntigravityImage omits imageConfig.background on gemini-3.1-flash-image",
+      flashImageConfig === undefined,
+      "requestAntigravityImage omits imageConfig.background (and empty imageConfig) on gemini-3.1-flash-image",
     );
   } finally {
     globalThis.fetch = originalFetch;
@@ -702,6 +845,14 @@ async function main() {
         properties?: Record<string, { enum?: readonly string[] }>;
       }
     ).properties;
+    assert(
+      JSON.stringify(schemaProps?.aspectRatio?.enum) === JSON.stringify(IMAGE_ASPECT_RATIO_OPTIONS),
+      "generate_image schema exposes IMAGE_ASPECT_RATIO_OPTIONS enum (auto + 14 ratios)",
+    );
+    assert(
+      JSON.stringify(schemaProps?.imageSize?.enum) === JSON.stringify(IMAGE_SIZE_OPTIONS),
+      "generate_image schema exposes IMAGE_SIZE_OPTIONS enum (auto, 1K, 2K, 4K, 8K)",
+    );
     assert(
       JSON.stringify(schemaProps?.thinkingLevel?.enum) === JSON.stringify(IMAGE_THINKING_LEVELS),
       "generate_image schema exposes IMAGE_THINKING_LEVELS enum",
@@ -759,8 +910,25 @@ async function main() {
     assert(
       primaryDetails.model === "gemini-nano-banana-3" &&
         primaryDetails.modelVersion === "gemini-nano-banana-3-001" &&
+        primaryDetails.imageSize === "2K" &&
         primaryDetails.thinkingLevel === "HIGH",
-      "primary details record model, modelVersion, and thinkingLevel",
+      "primary details record model, modelVersion, default imageSize 2K, and thinkingLevel",
+    );
+    assert(
+      (
+        primaryRequests[0]?.request as {
+          generationConfig?: { imageConfig?: Record<string, unknown> };
+        }
+      )?.generationConfig?.imageConfig?.imageSize === "2K" &&
+        !(
+          "aspectRatio" in
+          ((
+            primaryRequests[0]?.request as {
+              generationConfig?: { imageConfig?: Record<string, unknown> };
+            }
+          )?.generationConfig?.imageConfig ?? {})
+        ),
+      "generate_image defaults imageSize to 2K and omits aspectRatio when omitted",
     );
     assert(
       JSON.stringify(
@@ -979,6 +1147,105 @@ async function main() {
         bgFallbackDetails.background === undefined,
       `fallback output omits applied background: ${bgFallbackText}`,
     );
+
+    // 5. imageSize='auto' + aspectRatio='auto' omit imageConfig, whereas 8K + 8:1 clamp to 4K & omit 8:1 on fallback, and raw PNG bytes are preserved
+    const rgbaSample = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef,
+    ]);
+    const rgbaB64 = rgbaSample.toString("base64");
+    const autoRequests: Array<Record<string, unknown>> = [];
+    globalThis.fetch = async (_input, init) => {
+      autoRequests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response(imageSse(rgbaB64, "image/png") + "data: [DONE]\n", { status: 200 });
+    };
+    const autoRes = await imageTool.execute(
+      "call-auto-all",
+      { prompt: "auto controls", aspectRatio: "auto", imageSize: "auto", background: "auto" },
+      undefined,
+      undefined,
+      toolCtx,
+    );
+    const autoGenConfig = (
+      autoRequests[0]?.request as { generationConfig?: Record<string, unknown> }
+    )?.generationConfig;
+    assert(
+      autoGenConfig !== undefined && !("imageConfig" in autoGenConfig),
+      "generate_image with all controls 'auto' omits imageConfig cleanly",
+    );
+    const savedAutoPath = (autoRes.details as { savedPaths?: string[] }).savedPaths?.[0]!;
+    const diskBytes = await readFile(savedAutoPath);
+    assert(diskBytes.equals(rgbaSample), "raw PNG bytes are preserved without re-encoding");
+
+    const fallback8kRequests: Array<Record<string, unknown>> = [];
+    globalThis.fetch = async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      fallback8kRequests.push(parsed);
+      if (parsed.model === "gemini-nano-banana-3") {
+        return new Response(JSON.stringify({ error: { message: "model not found" } }), { status: 404 });
+      }
+      return new Response(imageSse(rgbaB64, "image/png") + "data: [DONE]\n", { status: 200 });
+    };
+    const fallback8kRes = await imageTool.execute(
+      "call-8k-fallback",
+      { prompt: "ultra wide landscape", aspectRatio: "8:1", imageSize: "8K", background: "opaque" },
+      undefined,
+      undefined,
+      toolCtx,
+    );
+    const primary8kImageConfig = (
+      fallback8kRequests[0]?.request as {
+        generationConfig?: { imageConfig?: Record<string, unknown> };
+      }
+    )?.generationConfig?.imageConfig;
+    const secondary4kImageConfig = (
+      fallback8kRequests[1]?.request as {
+        generationConfig?: { imageConfig?: Record<string, unknown> };
+      }
+    )?.generationConfig?.imageConfig;
+    assert(
+      primary8kImageConfig?.imageSize === "8K" &&
+        primary8kImageConfig?.aspectRatio === "8:1" &&
+        primary8kImageConfig?.background === "OPAQUE",
+      "primary nano-banana-3 receives 8K, 8:1, and OPAQUE",
+    );
+    assert(
+      secondary4kImageConfig?.imageSize === "4K" &&
+        !("aspectRatio" in (secondary4kImageConfig ?? {})) &&
+        !("background" in (secondary4kImageConfig ?? {})),
+      "fallback gemini-3.1-flash-image clamps 8K->4K and omits 8:1 & background",
+    );
+    assert(
+      (fallback8kRes.details as { imageSize?: string }).imageSize === "4K",
+      "generate_image details report clamped fallback imageSize 4K",
+    );
+
+    // 6. Invalid aspectRatio and imageSize reject cleanly before network
+    let invalidParamFetched = false;
+    globalThis.fetch = async () => {
+      invalidParamFetched = true;
+      return new Response("unexpected", { status: 500 });
+    };
+    for (const badParams of [
+      { prompt: "bad ratio", aspectRatio: "13:7" },
+      { prompt: "bad size", imageSize: "16K" },
+    ]) {
+      try {
+        await imageTool.execute(
+          "call-invalid-param",
+          badParams as unknown as { prompt: string },
+          undefined,
+          undefined,
+          toolCtx,
+        );
+        fail(`expected invalid params ${JSON.stringify(badParams)} to throw`);
+      } catch (error) {
+        assert(
+          error instanceof Error && /Unsupported (aspect ratio|image size)/.test(error.message),
+          `rejects invalid param cleanly: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    assert(!invalidParamFetched, "invalid aspectRatio / imageSize never hits network");
   } finally {
     globalThis.fetch = originalFetch;
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

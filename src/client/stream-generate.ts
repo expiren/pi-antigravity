@@ -2,6 +2,7 @@ import { AntigravityRequestType, AntigravityUserAgent } from "../types/enums.js"
 import { antigravityFetch } from "../utils/http.js";
 import { redactSecrets, safeError } from "../utils/security.js";
 import { antigravityRequestEnvelope, isRecord } from "../utils/util.js";
+import type { AgyTransportOptions } from "./agy-transport.js";
 import {
   antigravityHeaders,
   endpointCandidates,
@@ -116,6 +117,27 @@ async function readSse(
   const decoder = new TextDecoder();
   let buffer = "";
   const chunks: StreamGenerateChunk[] = [];
+  const processLine = (line: string): string | undefined => {
+    if (!line.startsWith("data:")) return undefined;
+    const json = line.slice(5).trim();
+    if (!json || json === "[DONE]") return undefined;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(json);
+    } catch {
+      return undefined;
+    }
+    const chunk = normalizeChunk(parsed);
+    if (!chunk) return undefined;
+    chunks.push(chunk);
+    onChunk?.(chunk);
+    if (chunk.error) {
+      const message = chunk.error.message || JSON.stringify(chunk.error);
+      const code = chunk.error.code || chunk.error.status || "unknown";
+      return `Antigravity API error (${code}): ${message}`;
+    }
+    return undefined;
+  };
   try {
     while (true) {
       if (signal?.aborted) return { chunks, aborted: true };
@@ -123,28 +145,23 @@ async function readSse(
       if (result.done) break;
       if (!(result.value instanceof Uint8Array)) continue;
       buffer += decoder.decode(result.value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        if (!line.startsWith("data:")) continue;
-        const json = line.slice(5).trim();
-        if (!json || json === "[DONE]") continue;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(json);
-        } catch {
-          continue;
-        }
-        const chunk = normalizeChunk(parsed);
-        if (!chunk) continue;
-        chunks.push(chunk);
-        onChunk?.(chunk);
-        if (chunk.error) {
-          const message = chunk.error.message || JSON.stringify(chunk.error);
-          const code = chunk.error.code || chunk.error.status || "unknown";
-          return { chunks, error: `Antigravity API error (${code}): ${message}` };
-        }
+      let start = 0;
+      while (true) {
+        const nl = buffer.indexOf("\n", start);
+        if (nl < 0) break;
+        const line = buffer.slice(start, nl);
+        start = nl + 1;
+        const err = processLine(line);
+        if (err) return { chunks, error: err };
       }
+      if (start > 0) {
+        buffer = buffer.slice(start);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.length > 0) {
+      const err = processLine(buffer);
+      if (err) return { chunks, error: err };
     }
   } finally {
     reader.releaseLock();
@@ -158,6 +175,7 @@ export async function streamGenerateContent(options: {
   request: StreamGenerateRequest;
   /** Optional local safety budget for the complete serialized request envelope. */
   maxRequestBytes?: number;
+  transportOptions?: AgyTransportOptions;
   signal?: AbortSignal;
   /** Search and URL context stream text from here. Image generation ignores it. */
   onChunk?: (chunk: StreamGenerateChunk) => void;
@@ -234,12 +252,16 @@ export async function streamGenerateContent(options: {
   for (const endpoint of endpointCandidates()) {
     if (options.signal?.aborted) return abortedResult();
     try {
-      const response = await antigravityFetch(`${endpoint}${STREAM_GENERATE_CONTENT_PATH}`, {
-        method: "POST",
-        headers,
-        body,
-        signal: options.signal,
-      });
+      const response = await antigravityFetch(
+        `${endpoint}${STREAM_GENERATE_CONTENT_PATH}`,
+        {
+          method: "POST",
+          headers,
+          body,
+          signal: options.signal,
+        },
+        options.transportOptions,
+      );
       if (!response.ok) {
         const message = jsonOrTextError(await response.text()).slice(0, 400);
         last = failure(message, { status: response.status });
