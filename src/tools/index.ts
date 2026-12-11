@@ -276,7 +276,7 @@ async function generateWithPreference(options: {
     if (!canRetry) break;
 
     const next = await options.credentialSource.rotate(triedTokens);
-    if (triedTokens.has(next.token)) break;
+    if (!next || triedTokens.has(next.token)) break;
 
     rotations++;
     triedTokens.add(next.token);

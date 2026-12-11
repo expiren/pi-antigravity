@@ -23,6 +23,8 @@ export {
   readAccountApiKeys,
   rememberAccount,
   removeAccount,
+  rolloverActiveAccount,
+  rolloverActiveAccountDetails,
   updateRememberedAccount,
   waitForPendingBootstrap,
 } from "./accounts.js";
@@ -30,6 +32,8 @@ export type {
   AccountAccess,
   AccountSummary,
   ReadAccountApiKeysOptions,
+  RolloverOptions,
+  RolloverResult,
   StoredAccount,
 } from "./accounts.js";
 export {

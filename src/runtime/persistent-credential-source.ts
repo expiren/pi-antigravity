@@ -1,13 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { getAccountApiKey, loadAccountStore, syncCurrentAuth } from "../auth/accounts.js";
+import {
+  getAccountApiKey,
+  loadAccountStore,
+  rolloverActiveAccountDetails,
+  syncCurrentAuth,
+} from "../auth/accounts.js";
 import { quarantineAccount, sanitizeQuarantineError } from "../auth/quarantine.js";
 import { OAuthRefreshError } from "../auth/oauth.js";
 import { setHealthSelection, type HealthSelection } from "../diagnostics/diagnostics.js";
 import { classifyHealthFailure } from "../health/classification.js";
 import { healthScope, recordKey } from "../health/scope.js";
-import { HealthPoolError, selectAccount } from "../health/selection.js";
+import { HealthPoolError, scopeFor, selectAccount } from "../health/selection.js";
 import { HealthStore, healthStorePath } from "../health/store.js";
-import type { HealthScope } from "../health/types.js";
+import type { HealthFailure, HealthScope } from "../health/types.js";
+import { resolveAccountRoutingMode, resolveMaxStickyHops } from "../settings.js";
 import type { AntigravityApiKey, CredentialFailure, CredentialSource } from "../types/types.js";
 import { antigravityEnv } from "../utils/util.js";
 
@@ -23,6 +29,16 @@ function maxRefreshFallbacks(): number {
   return Number.isSafeInteger(value) && value >= 1 && value <= 100 ? value : 3;
 }
 
+/** Only hard quota exhaustion or permanent account/auth failures qualify for sticky rollover. */
+function isStickyRolloverFailure(failure: HealthFailure): boolean {
+  if (failure.global) return false;
+  return (
+    failure.status === "hard_quota" ||
+    (failure.status === "auth_error" &&
+      (failure.reason === "account_ineligible" || failure.reason === "authentication_required"))
+  );
+}
+
 /** Per-request state, never shared by concurrent streams using the default source. */
 export class PersistentCredentialSource implements CredentialSource {
   private readonly reservationId = randomUUID();
@@ -31,6 +47,8 @@ export class PersistentCredentialSource implements CredentialSource {
   private accountId?: string;
   private creds?: AntigravityApiKey;
   private selection?: HealthSelection;
+  private stickyHops = 0;
+  private rolloverEligible = false;
 
   constructor(
     private model: string,
@@ -38,10 +56,93 @@ export class PersistentCredentialSource implements CredentialSource {
     private readonly now: () => number = () => Date.now(),
   ) {}
 
+  private recordRefreshFailure(scope: HealthScope, refreshErr: OAuthRefreshError): void {
+    const cooldownMs = refreshErr.retryable
+      ? REFRESH_TRANSIENT_COOLDOWN_MS
+      : REFRESH_PERMANENT_COOLDOWN_MS;
+    this.store.update((state) => {
+      const key = recordKey(scope);
+      const previous = state.records[key];
+      const cooldownUntil = this.now() + cooldownMs;
+      const keepPrevious = previous && previous.cooldownUntil > cooldownUntil;
+      state.records[key] = {
+        ...previous,
+        ...scope,
+        status: keepPrevious
+          ? previous.status
+          : refreshErr.retryable
+            ? "temporary_unavailable"
+            : "auth_error",
+        reason: keepPrevious
+          ? previous.reason
+          : refreshErr.retryable
+            ? "provider_unavailable"
+            : "authentication_required",
+        cooldownUntil: keepPrevious ? previous.cooldownUntil : cooldownUntil,
+        observedAt: this.now(),
+      };
+      delete state.reservations[this.reservationId];
+    });
+  }
+
+  private async performStickyRollover(
+    fromAccountId: string,
+    excludedAccountIds: ReadonlySet<string>,
+    excludedTokens: ReadonlySet<string>,
+  ): Promise<AntigravityApiKey | undefined> {
+    const remaining = resolveMaxStickyHops() - this.stickyHops;
+    if (remaining <= 0) return undefined;
+    const result = await rolloverActiveAccountDetails(fromAccountId, {
+      excludedAccountIds,
+      excludedTokens,
+      maxHops: remaining,
+      selectCandidate: (accounts, activeAccountId, exclIds, exclToks) => {
+        const chosen = this.store.update((state) =>
+          selectAccount({
+            state,
+            accounts,
+            activeAccountId,
+            model: this.model,
+            excluded: exclIds,
+            excludedTokens: exclToks,
+            reservationId: this.reservationId,
+            now: this.now(),
+            skipReservations: true,
+            sequentialOrder: true,
+          }),
+        );
+        return chosen instanceof HealthPoolError ? undefined : chosen.account;
+      },
+      onCandidateRefreshError: (account, err) => {
+        if (err instanceof OAuthRefreshError) {
+          this.recordRefreshFailure(scopeFor(account, this.model), err);
+        }
+      },
+    });
+    if (!result) return undefined;
+    this.stickyHops += result.hopsUsed;
+    this.accountId = result.account.accountId;
+    this.triedIds.add(result.account.accountId);
+    this.scope = healthScope(result.account.accountId, result.apiKey.projectId, this.model);
+    this.creds = result.apiKey;
+    this.selection = {
+      selectedAccount: result.account.accountId,
+      runtimeModel: this.model,
+      rotationCount: (this.selection?.rotationCount ?? 0) + 1,
+      skipReasons: this.selection?.skipReasons ?? {},
+      basis: this.selection?.basis ?? "unknown",
+      lastFailureClass: this.selection?.lastFailureClass,
+    };
+    setHealthSelection(this.selection);
+    return result.apiKey;
+  }
+
   private async select(
     excludedTokens: ReadonlySet<string>,
     preferredAccountId?: string,
   ): Promise<AntigravityApiKey> {
+    const mode = resolveAccountRoutingMode();
+    const isPool = mode === "pool";
     let accounts = loadAccountStore(true);
     if (!Object.keys(accounts.accounts).length) {
       // Import the legacy auth-only case once; health updates never activate an account.
@@ -67,7 +168,9 @@ export class PersistentCredentialSource implements CredentialSource {
           excludedTokens,
           reservationId: this.reservationId,
           now: this.now(),
-          preferredAccountId,
+          preferredAccountId: isPool ? preferredAccountId : undefined,
+          singleAccountOnly: !isPool,
+          skipReservations: !isPool,
         }),
       );
       if (chosen instanceof HealthPoolError) {
@@ -106,38 +209,23 @@ export class PersistentCredentialSource implements CredentialSource {
         if (!refreshErr) throw err;
         lastRefreshError = refreshErr;
         // Record a health cooldown so other concurrent requests also skip this account.
-        const scope = healthScope(
-          chosen.account.accountId,
-          chosen.scope.projectId,
-          chosen.scope.model,
-        );
-        const cooldownMs = refreshErr.retryable
-          ? REFRESH_TRANSIENT_COOLDOWN_MS
-          : REFRESH_PERMANENT_COOLDOWN_MS;
-        this.store.update((state) => {
-          const key = recordKey(scope);
-          const previous = state.records[key];
-          const cooldownUntil = this.now() + cooldownMs;
-          const keepPrevious = previous && previous.cooldownUntil > cooldownUntil;
-          state.records[key] = {
-            ...previous,
-            ...scope,
-            status: keepPrevious
-              ? previous.status
-              : refreshErr.retryable ? "temporary_unavailable" : "auth_error",
-            reason: keepPrevious
-              ? previous.reason
-              : refreshErr.retryable ? "provider_unavailable" : "authentication_required",
-            cooldownUntil: keepPrevious ? previous.cooldownUntil : cooldownUntil,
-            observedAt: this.now(),
-          };
-          delete state.reservations[this.reservationId];
-        });
-        // Exclude this account from further selection in this pass.
+        this.recordRefreshFailure(chosen.scope, refreshErr);
+        // Active-only and transient OAuth failures stay pinned without waking idle accounts.
+        if (mode === "active-only" || (mode === "sticky-failover" && refreshErr.retryable)) {
+          throw refreshErr;
+        }
+        if (mode === "sticky-failover") {
+          const rolled = await this.performStickyRollover(
+            chosen.account.accountId,
+            new Set([...this.triedIds, ...refreshExcluded]),
+            excludedTokens,
+          );
+          if (rolled) return rolled;
+          throw refreshErr;
+        }
+        // Pool mode: exclude this account and continue cycling.
         refreshExcluded.add(chosen.scope.accountId);
-        // Permanent: skip immediately, don't count toward transient circuit breaker.
         if (!refreshErr.retryable) continue;
-        // Transient: circuit-break after N consecutive failures.
         consecutiveTransient++;
         if (consecutiveTransient >= cap) throw refreshErr;
       }
@@ -152,8 +240,13 @@ export class PersistentCredentialSource implements CredentialSource {
     return this.scope?.accountId;
   }
 
-  async rotate(excluded: ReadonlySet<string>): Promise<AntigravityApiKey> {
-    return this.select(excluded);
+  async rotate(excluded: ReadonlySet<string>): Promise<AntigravityApiKey | undefined> {
+    const mode = resolveAccountRoutingMode();
+    if (mode === "pool") return this.select(excluded);
+    if (mode === "active-only") return undefined;
+    if (!this.rolloverEligible || !this.accountId) return undefined;
+    this.rolloverEligible = false;
+    return this.performStickyRollover(this.accountId, this.triedIds, excluded);
   }
 
   async prepare(model: string, projectId: string): Promise<AntigravityApiKey> {
@@ -165,13 +258,20 @@ export class PersistentCredentialSource implements CredentialSource {
   }
 
   async failed(observation: CredentialFailure): Promise<boolean> {
-    if (!this.scope || !this.accountId) return false;
+    if (!this.scope || !this.accountId) {
+      this.rolloverEligible = false;
+      return false;
+    }
+    const mode = resolveAccountRoutingMode();
     const failure = classifyHealthFailure({ ...observation, now: this.now() });
     if (this.selection) {
       this.selection.lastFailureClass = failure.status;
       setHealthSelection(this.selection);
     }
-    if (failure.global) return false;
+    if (failure.global) {
+      this.rolloverEligible = false;
+      return false;
+    }
     const scope = healthScope(this.accountId, observation.projectId, observation.runtimeModel);
     this.store.update((state) => {
       const key = recordKey(scope);
@@ -200,8 +300,17 @@ export class PersistentCredentialSource implements CredentialSource {
       } catch {
         // Never crash the turn or lose account data on quarantine disk errors.
       }
-      return true;
     }
+    if (mode === "active-only") {
+      this.rolloverEligible = false;
+      return false;
+    }
+    if (mode === "sticky-failover") {
+      const eligible = isStickyRolloverFailure(failure) && this.stickyHops < resolveMaxStickyHops();
+      this.rolloverEligible = eligible;
+      return eligible;
+    }
+    if (failure.reason === "account_ineligible") return true;
     return failure.status !== "auth_error";
   }
 

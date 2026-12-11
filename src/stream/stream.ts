@@ -60,6 +60,7 @@ import {
 	PROVIDER_ID,
 } from "../models/models.js";
 import { costForModelId, repriceModel, type PricingResolver } from "../models/pricing.js";
+import { resolveAccountRoutingMode } from "../settings.js";
 import { redactSecrets, safeError } from "../utils/security.js";
 import {
 	ANTIGRAVITY_API,
@@ -2052,7 +2053,10 @@ export function streamAntigravity(
 						const friendly = friendlyAntigravityError(response?.status, lastText);
 						if (
 							response?.status === 429 ||
-							(response?.status === 403 && isIneligibleAccountFailure(response.status, lastText))
+							(response?.status === 403 && isIneligibleAccountFailure(response.status, lastText)) ||
+							(response?.status === 401 &&
+								typeof credentialSource?.failed === "function" &&
+								resolveAccountRoutingMode() === "sticky-failover")
 						) {
 							throw new RecoverableStreamError(friendly);
 						}

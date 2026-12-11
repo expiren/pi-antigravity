@@ -218,10 +218,17 @@ async function testCircuitBreakerAfter3TransientFailures(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-	await testTransientFallbackToNextAccount();
-	await testPermanentAuthErrorSkipsAccount();
-	await testCircuitBreakerAfter3TransientFailures();
-	console.log("All credential-source refresh-fallback tests passed!");
+	const savedRouting = process.env.ANTIGRAVITY_ACCOUNT_ROUTING;
+	process.env.ANTIGRAVITY_ACCOUNT_ROUTING = "pool";
+	try {
+		await testTransientFallbackToNextAccount();
+		await testPermanentAuthErrorSkipsAccount();
+		await testCircuitBreakerAfter3TransientFailures();
+		console.log("All credential-source refresh-fallback tests passed!");
+	} finally {
+		if (savedRouting === undefined) delete process.env.ANTIGRAVITY_ACCOUNT_ROUTING;
+		else process.env.ANTIGRAVITY_ACCOUNT_ROUTING = savedRouting;
+	}
 }
 
 main().catch((err) => {

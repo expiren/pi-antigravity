@@ -39,6 +39,7 @@ export async function fixture(run: (f: Fixture) => Promise<void> | void): Promis
     process.env.ANTIGRAVITY_NO_PREWARM = "1";
     process.env.ANTIGRAVITY_RUNTIME_MODEL = OPUS;
     process.env.ANTIGRAVITY_BASE_URL = "https://daily-cloudcode-pa.googleapis.com";
+    process.env.ANTIGRAVITY_ACCOUNT_ROUTING = "pool";
     delete process.env.ANTIGRAVITY_PROJECT_ID;
     delete process.env.NOAGY_PROJECT_ID;
     Date.now = () => f.now;

@@ -66,6 +66,9 @@ export type SelectionRequest = {
   now: number;
   activeAccountId?: string;
   preferredAccountId?: string;
+  singleAccountOnly?: boolean;
+  skipReservations?: boolean;
+  sequentialOrder?: boolean;
 };
 
 /** One locked transaction both orders candidates and reserves the selected stable identity. */
@@ -77,13 +80,40 @@ export function selectAccount(request: SelectionRequest):
       basis: "unknown" | "recent_success";
     }
   | HealthPoolError {
-  const { state, accounts, model, excluded, reservationId, now } = request;
+  const {
+    state,
+    accounts,
+    model,
+    excluded,
+    reservationId,
+    now,
+    singleAccountOnly,
+    skipReservations,
+  } = request;
   const skipReasons: Record<string, number> = { cooldown: 0, excluded: 0, reserved: 0 };
   const resets: number[] = [];
-  const candidates = accounts
+
+  let poolAccounts: readonly StoredAccount[] = accounts;
+  if (singleAccountOnly) {
+    const active = request.activeAccountId
+      ? accounts.find((account) => account.accountId === request.activeAccountId)
+      : undefined;
+    const fallback =
+      active ??
+      [...accounts].sort(
+        (a, b) => a.addedAt - b.addedAt || a.accountId.localeCompare(b.accountId),
+      )[0];
+    poolAccounts = fallback ? [fallback] : [];
+  }
+
+  const candidates = poolAccounts
     .map((account) => ({ account, scope: scopeFor(account, model) }))
     .filter(({ account, scope }) => {
-      if (excluded.has(scope.accountId) || request.excludedTokens.has(account.access)) {
+      if (
+        excluded.has(scope.accountId) ||
+        excluded.has(account.accountId) ||
+        request.excludedTokens.has(account.access)
+      ) {
         skipReasons.excluded++;
         return false;
       }
@@ -94,6 +124,7 @@ export function selectAccount(request: SelectionRequest):
         return false;
       }
       if (
+        !skipReservations &&
         Object.values(state.reservations).some(
           (lease) =>
             lease.id !== reservationId && lease.accountId === scope.accountId && lease.until > now,
@@ -118,7 +149,10 @@ export function selectAccount(request: SelectionRequest):
         order ||
         Number(b.account.accountId === request.activeAccountId) -
           Number(a.account.accountId === request.activeAccountId) ||
-        a.scope.accountId.localeCompare(b.scope.accountId)
+        (request.sequentialOrder
+          ? a.account.addedAt - b.account.addedAt ||
+            a.account.accountId.localeCompare(b.account.accountId)
+          : a.scope.accountId.localeCompare(b.scope.accountId))
       );
     });
   const chosen = candidates[0];
@@ -137,11 +171,13 @@ export function selectAccount(request: SelectionRequest):
     lastAttemptAt: now,
     attemptOrder: ++state.sequence,
   };
-  state.reservations[reservationId] = {
-    id: reservationId,
-    ...chosen.scope,
-    until: now + RESERVATION_MS,
-    ownerPid: process.pid,
-  };
+  if (!skipReservations) {
+    state.reservations[reservationId] = {
+      id: reservationId,
+      ...chosen.scope,
+      until: now + RESERVATION_MS,
+      ownerPid: process.pid,
+    };
+  }
   return { ...chosen, skipReasons, basis };
 }

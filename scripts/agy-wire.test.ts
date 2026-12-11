@@ -10,8 +10,15 @@ import {
   listAccounts,
   loadAccountStore,
   readAccountApiKeys,
+  rolloverActiveAccount,
 } from "../src/auth/accounts.js";
-import { _setOAuthFetch, getApiKey, refreshAntigravityToken } from "../src/auth/oauth.js";
+import {
+  _setOAuthFetch,
+  _setOAuthRetrySleep,
+  getApiKey,
+  OAuthRefreshError,
+  refreshAntigravityToken,
+} from "../src/auth/oauth.js";
 import {
   _setAgyTransport,
   AGY_CLI_CHANGE_LIST,
@@ -26,7 +33,15 @@ import {
   stableProjectId,
   streamGenerateContent,
 } from "../src/client/index.js";
+import { HealthPoolError } from "../src/health/selection.js";
+import { HealthStore } from "../src/health/store.js";
 import { getModelEnum } from "../src/models/models.js";
+import {
+  AccountCredentialSource,
+  PersistentCredentialSource,
+  resolveAccountRoutingMode,
+  resolveMaxStickyHops,
+} from "../src/runtime/index.js";
 import { buildRequest, streamAntigravity } from "../src/stream/stream.js";
 import { AntigravityDashboardComponent, runAccountsDashboard } from "../src/ui/dashboard.js";
 import { fetchAccountUsage } from "../src/usage/usage.js";
@@ -1010,4 +1025,547 @@ describe("active-only readAccountApiKeys and dashboard preload prevention", () =
     done({ action: "close" });
     await running;
   });
+});
+
+describe("accountRouting modes and sticky-failover rollover", () => {
+  const prevDir = process.env.PI_CODING_AGENT_DIR;
+  const prevRouting = process.env.ANTIGRAVITY_ACCOUNT_ROUTING;
+  const prevNoAgyRouting = process.env.NOAGY_ACCOUNT_ROUTING;
+  const prevMaxHops = process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
+  const prevNoAgyMaxHops = process.env.NOAGY_MAX_STICKY_HOPS;
+  const prevProjectId = process.env.ANTIGRAVITY_PROJECT_ID;
+  const prevNoAgyProjectId = process.env.NOAGY_PROJECT_ID;
+  const prevBaseUrl = process.env.ANTIGRAVITY_BASE_URL;
+  const tempDirs: string[] = [];
+
+  type AccountSpec = {
+    id: string;
+    access?: string;
+    refresh?: string;
+    expires?: number;
+    projectId?: string;
+    addedAt?: number;
+  };
+
+  function seedAccountsStore(
+    specs: AccountSpec[],
+    activeAccountId = specs[0]?.id,
+    extraSettings: Record<string, unknown> = {},
+  ): string {
+    const dir = mkdtempSync(join(tmpdir(), "pi-antigravity-routing-mode-"));
+    tempDirs.push(dir);
+    process.env.PI_CODING_AGENT_DIR = dir;
+    process.env.ANTIGRAVITY_BASE_URL = "https://daily-cloudcode-pa.googleapis.com";
+    delete process.env.ANTIGRAVITY_PROJECT_ID;
+    delete process.env.NOAGY_PROJECT_ID;
+    delete process.env.ANTIGRAVITY_ACCOUNT_ROUTING;
+    delete process.env.NOAGY_ACCOUNT_ROUTING;
+    delete process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
+    delete process.env.NOAGY_MAX_STICKY_HOPS;
+
+    const accounts = Object.fromEntries(
+      specs.map((spec, idx) => [
+        spec.id,
+        {
+          accountId: spec.id,
+          email: spec.id,
+          access: spec.access ?? `tok-${spec.id}`,
+          refresh: spec.refresh ?? `ref-${spec.id}`,
+          expires: spec.expires ?? Date.now() + 3_600_000,
+          projectId: spec.projectId ?? `proj-${spec.id.split("@")[0]}`,
+          addedAt: spec.addedAt ?? (idx + 1) * 1000,
+          lastUsedAt: 1000,
+        },
+      ]),
+    );
+    writeFileSync(
+      join(dir, "pi-antigravity.json"),
+      JSON.stringify({
+        version: 1,
+        activeAccountId,
+        accounts,
+        ...extraSettings,
+      }),
+    );
+    const active = activeAccountId ? accounts[activeAccountId] : undefined;
+    writeFileSync(
+      join(dir, "auth.json"),
+      JSON.stringify(
+        active
+          ? {
+              antigravity: {
+                type: "oauth",
+                email: active.email,
+                access: active.access,
+                refresh: active.refresh,
+                expires: active.expires,
+                projectId: active.projectId,
+              },
+            }
+          : {},
+      ),
+    );
+    return dir;
+  }
+
+  afterEach(() => {
+    _setAgyTransport(undefined);
+    _setOAuthFetch((...args) => globalThis.fetch(...args));
+    _setOAuthRetrySleep(async () => {});
+    clearProjectCache();
+    clearAccountSessionCache();
+    clearSessionTrajectoryMap();
+    if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevDir;
+    if (prevRouting === undefined) delete process.env.ANTIGRAVITY_ACCOUNT_ROUTING;
+    else process.env.ANTIGRAVITY_ACCOUNT_ROUTING = prevRouting;
+    if (prevNoAgyRouting === undefined) delete process.env.NOAGY_ACCOUNT_ROUTING;
+    else process.env.NOAGY_ACCOUNT_ROUTING = prevNoAgyRouting;
+    if (prevMaxHops === undefined) delete process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
+    else process.env.ANTIGRAVITY_MAX_STICKY_HOPS = prevMaxHops;
+    if (prevNoAgyMaxHops === undefined) delete process.env.NOAGY_MAX_STICKY_HOPS;
+    else process.env.NOAGY_MAX_STICKY_HOPS = prevNoAgyMaxHops;
+    if (prevProjectId === undefined) delete process.env.ANTIGRAVITY_PROJECT_ID;
+    else process.env.ANTIGRAVITY_PROJECT_ID = prevProjectId;
+    if (prevNoAgyProjectId === undefined) delete process.env.NOAGY_PROJECT_ID;
+    else process.env.NOAGY_PROJECT_ID = prevNoAgyProjectId;
+    if (prevBaseUrl === undefined) delete process.env.ANTIGRAVITY_BASE_URL;
+    else process.env.ANTIGRAVITY_BASE_URL = prevBaseUrl;
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves accountRouting precedence (env -> pi-antigravity.json -> sticky-failover) and bounded sticky hops", () => {
+    seedAccountsStore([{ id: "a@example.com" }]);
+    expect(resolveAccountRoutingMode()).toBe("sticky-failover");
+    expect(resolveMaxStickyHops()).toBe(2);
+
+    const dir = seedAccountsStore([{ id: "a@example.com" }], "a@example.com", {
+      accountRouting: "active-only",
+    });
+    expect(resolveAccountRoutingMode()).toBe("active-only");
+
+    process.env.ANTIGRAVITY_ACCOUNT_ROUTING = "POOL";
+    expect(resolveAccountRoutingMode()).toBe("pool");
+
+    process.env.ANTIGRAVITY_ACCOUNT_ROUTING = "Sticky-Failover";
+    expect(resolveAccountRoutingMode()).toBe("sticky-failover");
+
+    // Invalid env falls back cleanly to sticky-failover.
+    process.env.ANTIGRAVITY_ACCOUNT_ROUTING = "invalid-mode";
+    expect(resolveAccountRoutingMode()).toBe("sticky-failover");
+
+    delete process.env.ANTIGRAVITY_ACCOUNT_ROUTING;
+    writeFileSync(
+      join(dir, "pi-antigravity.json"),
+      JSON.stringify({ version: 1, accountRouting: "invalid", accounts: {} }),
+    );
+    expect(resolveAccountRoutingMode()).toBe("sticky-failover");
+
+    process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "4";
+    expect(resolveMaxStickyHops()).toBe(4);
+    process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "99";
+    expect(resolveMaxStickyHops()).toBe(5);
+    process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "0";
+    expect(resolveMaxStickyHops()).toBe(1);
+    process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "bad";
+    expect(resolveMaxStickyHops()).toBe(2);
+  });
+
+  it("sticky-failover pins parallel subagents to the active account with no reservation splitting or idle refreshes", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "b@example.com", access: "expired-b", refresh: "ref-b", expires: 0 },
+        { id: "c@example.com", access: "expired-c", refresh: "ref-c", expires: 0 },
+      ],
+      "a@example.com",
+    );
+
+    const oauthCalls: string[] = [];
+    _setOAuthFetch(async (_input, init) => {
+      oauthCalls.push(String(init?.body ?? ""));
+      return new Response("unexpected refresh", { status: 500 });
+    });
+
+    const store = new HealthStore(join(dir, "antigravity-account-health.json"));
+    const s1 = new PersistentCredentialSource("gemini-4-hydrogen-low", store);
+    const s2 = new PersistentCredentialSource("gemini-4-hydrogen-low", store);
+    const s3 = new PersistentCredentialSource("gemini-4-hydrogen-low", store);
+
+    const [k1, k2, k3] = await Promise.all([s1.current(), s2.current(), s3.current()]);
+    expect([k1.token, k2.token, k3.token]).toEqual(["tok-a", "tok-a", "tok-a"]);
+    expect(oauthCalls).toEqual([]);
+    expect(Object.keys(store.snapshot().reservations)).toEqual([]);
+  }, 15_000);
+
+  it("sticky-failover does NOT roll over or wake idle accounts on transient 429, 5xx, or timeouts", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "b@example.com", access: "expired-b", refresh: "ref-b", expires: 0 },
+        { id: "c@example.com", access: "expired-c", refresh: "ref-c", expires: 0 },
+      ],
+      "a@example.com",
+    );
+
+    const oauthCalls: string[] = [];
+    _setOAuthFetch(async (_input, init) => {
+      oauthCalls.push(String(init?.body ?? ""));
+      return Response.json({ access_token: "fresh-b", expires_in: 3600 });
+    });
+
+    let now = Date.now() - 1_000_000;
+    const store = new HealthStore(join(dir, "antigravity-account-health.json"), {
+      now: () => now,
+    });
+    const s1 = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    await s1.current();
+    const canRetryTransient = await s1.failed({
+      runtimeModel: "gemini-4-hydrogen-low",
+      projectId: "proj-a",
+      status: 429,
+      body: "Rate limit exceeded per minute",
+    });
+    expect(canRetryTransient).toBe(false);
+    expect(await s1.rotate(new Set(["tok-a"]))).toBeUndefined();
+
+    // During A's transient cooldown, s2 stays pinned (HealthPoolError cooldown) without waking B/C.
+    const s2 = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    await expect(s2.current()).rejects.toThrow(HealthPoolError);
+    expect(oauthCalls).toEqual([]);
+
+    now += 61_000;
+    expect((await s2.current()).token).toBe("tok-a");
+    const canRetryGeneric = await s2.failed({
+      runtimeModel: "gemini-4-hydrogen-low",
+      projectId: "proj-a",
+      status: 429,
+      body: "Resource has been exhausted (e.g. check quota).",
+    });
+    expect(canRetryGeneric).toBe(false);
+    expect(await s2.rotate(new Set(["tok-a"]))).toBeUndefined();
+
+    const acctSource = new AccountCredentialSource();
+    await acctSource.current();
+    expect(
+      await acctSource.failed({
+        runtimeModel: "gemini-4-hydrogen-low",
+        projectId: "proj-a",
+        status: 429,
+        body: "Rate limit exceeded per minute",
+      }),
+    ).toBe(false);
+    expect(await acctSource.rotate(new Set(["tok-a"]))).toBeUndefined();
+
+    expect(oauthCalls).toEqual([]);
+    expect(loadAccountStore().activeAccountId).toBe("a@example.com");
+
+    // End-to-end streamAntigravity also stays pinned on transient 429 without waking B/C.
+    const seenTokens: string[] = [];
+    _setAgyTransport(async (_url, init) => {
+      const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+      seenTokens.push(tok);
+      return new Response("Rate limit exceeded per minute", { status: 429 });
+    });
+
+    const errResult = await streamAntigravity(
+      testModel,
+      { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+      { credentialSource: new AccountCredentialSource(), reasoning: "low" },
+    ).result();
+    expect(errResult.stopReason).toBe("error");
+    expect(seenTokens).toEqual(["tok-a"]);
+    expect(oauthCalls).toEqual([]);
+    expect(loadAccountStore().activeAccountId).toBe("a@example.com");
+  }, 15_000);
+
+  it("sticky-failover coalesces 3 concurrent hard-quota rollovers into 1 switch A -> B leaving C untouched", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "b@example.com", access: "expired-b", refresh: "ref-b", expires: 0 },
+        { id: "c@example.com", access: "expired-c", refresh: "ref-c", expires: 0 },
+      ],
+      "a@example.com",
+    );
+
+    const refreshedTokens: string[] = [];
+    _setOAuthFetch(async (_input, init) => {
+      const body = String(init?.body ?? "");
+      const match = /refresh_token=([^&]+)/.exec(body);
+      const ref = decodeURIComponent(match?.[1] ?? "");
+      refreshedTokens.push(ref);
+      // Small async yield ensures all 3 concurrent subagents overlap mid-rollover.
+      await new Promise((r) => setTimeout(r, 15));
+      return Response.json({
+        access_token: `fresh-${ref.replace("ref-", "")}`,
+        expires_in: 3600,
+      });
+    });
+
+    const seenStreamTokens: string[] = [];
+    _setAgyTransport(async (url, init) => {
+      const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+      if (url.endsWith(":loadCodeAssist")) {
+        return Response.json({ cloudaicompanionProject: "aicode-consumers" });
+      }
+      if (url.includes(":streamGenerateContent")) {
+        seenStreamTokens.push(tok);
+        if (tok === "tok-a") {
+          return new Response("Individual quota reached. Resets in 4h.", { status: 429 });
+        }
+        return new Response(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [{ content: { parts: [{ text: `ok-from-${tok}` }] }, finishReason: "STOP" }],
+            },
+          })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const results = await Promise.all([
+      streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "subagent 1", timestamp: Date.now() }] },
+        { credentialSource: new AccountCredentialSource(), reasoning: "low" },
+      ).result(),
+      streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "subagent 2", timestamp: Date.now() }] },
+        { credentialSource: new AccountCredentialSource(), reasoning: "low" },
+      ).result(),
+      streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "subagent 3", timestamp: Date.now() }] },
+        { credentialSource: new AccountCredentialSource(), reasoning: "low" },
+      ).result(),
+    ]);
+
+    for (const res of results) {
+      expect(res.stopReason).toBe("stop");
+    }
+    // Exactly 1 rollover A -> B happened (B refreshed once, C never refreshed or touched).
+    expect(refreshedTokens).toEqual(["ref-b"]);
+    expect(seenStreamTokens.filter((t) => t === "tok-a").length).toBe(3);
+    expect(seenStreamTokens.filter((t) => t === "fresh-b").length).toBe(3);
+    expect(seenStreamTokens.some((t) => t.includes("c"))).toBe(false);
+
+    const diskStore = JSON.parse(readFileSync(join(dir, "pi-antigravity.json"), "utf8")) as {
+      activeAccountId?: string;
+    };
+    expect(diskStore.activeAccountId).toBe("b@example.com");
+    const diskAuth = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")) as {
+      antigravity?: { email?: string; access?: string };
+    };
+    expect(diskAuth.antigravity?.email).toBe("b@example.com");
+    expect(diskAuth.antigravity?.access).toBe("fresh-b");
+
+    // A late follower still referencing fromAccountId="a@example.com" adopts B without switching to C.
+    const lateAdopted = await rolloverActiveAccount("a@example.com");
+    expect(lateAdopted?.token).toBe("fresh-b");
+    expect(loadAccountStore().activeAccountId).toBe("b@example.com");
+    expect(refreshedTokens).toEqual(["ref-b"]);
+  }, 20_000);
+
+  it("sticky-failover enforces ANTIGRAVITY_MAX_STICKY_HOPS cap on multi-failure cascade", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "b@example.com", access: "tok-b", refresh: "ref-b" },
+        { id: "c@example.com", access: "tok-c", refresh: "ref-c" },
+        { id: "d@example.com", access: "expired-d", refresh: "ref-d", expires: 0 },
+      ],
+      "a@example.com",
+    );
+    process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "2";
+
+    const refreshedRefs: string[] = [];
+    _setOAuthFetch(async (_input, init) => {
+      refreshedRefs.push(String(init?.body ?? ""));
+      return new Response("unexpected refresh", { status: 500 });
+    });
+
+    const attemptedTokens: string[] = [];
+    _setAgyTransport(async (url, init) => {
+      const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+      if (url.includes(":streamGenerateContent")) {
+        attemptedTokens.push(tok);
+        return new Response("Your account is not eligible for Gemini Code Assist at this time.", {
+          status: 403,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const res = await streamAntigravity(
+      testModel,
+      { messages: [{ role: "user", content: "cascade", timestamp: Date.now() }] },
+      { credentialSource: new AccountCredentialSource(), reasoning: "low" },
+    ).result();
+
+    expect(res.stopReason).toBe("error");
+    // Initial A + hop 1 (B) + hop 2 (C) = 3 attempts; D must never be touched or refreshed.
+    expect(attemptedTokens).toEqual(["tok-a", "tok-b", "tok-c"]);
+    expect(refreshedRefs).toEqual([]);
+    expect(loadAccountStore().accounts["d@example.com"]?.access).toBe("expired-d");
+    const storeSnapshot = new HealthStore(join(dir, "antigravity-account-health.json")).snapshot();
+    expect(Object.keys(storeSnapshot.reservations)).toEqual([]);
+  }, 15_000);
+
+  it("sticky-failover recovers once from permanent invalid_grant OAuthRefreshError without skipping transient OAuth errors", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "expired-a", refresh: "ref-a", expires: 0 },
+        { id: "b@example.com", access: "tok-b", refresh: "ref-b" },
+        { id: "c@example.com", access: "expired-c", refresh: "ref-c", expires: 0 },
+      ],
+      "a@example.com",
+    );
+
+    const refreshBodies: string[] = [];
+    _setOAuthFetch(async (_input, init) => {
+      const body = String(init?.body ?? "");
+      refreshBodies.push(body);
+      if (body.includes("ref-a")) {
+        return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+      }
+      return Response.json({ access_token: "fresh-other", expires_in: 3600 });
+    });
+
+    const source = new PersistentCredentialSource(
+      "gemini-4-hydrogen-low",
+      new HealthStore(join(dir, "antigravity-account-health.json")),
+    );
+    const key = await source.current();
+    expect(key.token).toBe("tok-b");
+    expect(refreshBodies.length).toBe(1);
+    expect(loadAccountStore().activeAccountId).toBe("b@example.com");
+
+    // Transient 500 OAuth error in sticky-failover must NOT roll over to C.
+    writeFileSync(
+      join(dir, "pi-antigravity.json"),
+      JSON.stringify({
+        version: 1,
+        activeAccountId: "b@example.com",
+        accounts: {
+          "b@example.com": {
+            accountId: "b@example.com",
+            email: "b@example.com",
+            access: "expired-b",
+            refresh: "ref-b",
+            expires: 0,
+            projectId: "proj-b",
+            addedAt: 2000,
+            lastUsedAt: 2000,
+          },
+          "c@example.com": {
+            accountId: "c@example.com",
+            email: "c@example.com",
+            access: "expired-c",
+            refresh: "ref-c",
+            expires: 0,
+            projectId: "proj-c",
+            addedAt: 3000,
+            lastUsedAt: 3000,
+          },
+        },
+      }),
+    );
+    refreshBodies.length = 0;
+    _setOAuthFetch(async (_input, init) => {
+      refreshBodies.push(String(init?.body ?? ""));
+      return new Response(JSON.stringify({ error: "internal_failure" }), { status: 500 });
+    });
+
+    const transientSource = new PersistentCredentialSource(
+      "gemini-4-hydrogen-low",
+      new HealthStore(join(dir, "antigravity-account-health.json")),
+    );
+    let transientErr: unknown;
+    try {
+      await transientSource.current();
+    } catch (err) {
+      transientErr = err;
+    }
+    expect(transientErr instanceof OAuthRefreshError && transientErr.retryable).toBe(true);
+    expect(refreshBodies.every((b) => b.includes("ref-b"))).toBe(true);
+    expect(loadAccountStore().activeAccountId).toBe("b@example.com");
+  }, 15_000);
+
+  it("active-only mode never rotates or refreshes idle accounts even on hard quota or permanent auth failure", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "b@example.com", access: "expired-b", refresh: "ref-b", expires: 0 },
+        { id: "c@example.com", access: "expired-c", refresh: "ref-c", expires: 0 },
+      ],
+      "a@example.com",
+      { accountRouting: "active-only" },
+    );
+
+    const oauthCalls: string[] = [];
+    _setOAuthFetch(async (_input, init) => {
+      oauthCalls.push(String(init?.body ?? ""));
+      return Response.json({ access_token: "unexpected", expires_in: 3600 });
+    });
+
+    const store = new HealthStore(join(dir, "antigravity-account-health.json"));
+    const s1 = new PersistentCredentialSource("gemini-4-hydrogen-low", store);
+    const s2 = new PersistentCredentialSource("gemini-4-hydrogen-low", store);
+    expect((await Promise.all([s1.current(), s2.current()])).map((k) => k.token)).toEqual([
+      "tok-a",
+      "tok-a",
+    ]);
+
+    expect(
+      await s1.failed({
+        runtimeModel: "gemini-4-hydrogen-low",
+        projectId: "proj-a",
+        status: 429,
+        body: "Individual quota reached. Resets in 4h.",
+      }),
+    ).toBe(false);
+    expect(await s1.rotate(new Set(["tok-a"]))).toBeUndefined();
+
+    const acctSource = new AccountCredentialSource();
+    await acctSource.current();
+    expect(
+      await acctSource.failed({
+        runtimeModel: "gemini-4-hydrogen-low",
+        projectId: "proj-a",
+        status: 429,
+        body: "Individual quota reached. Resets in 4h.",
+      }),
+    ).toBe(false);
+    expect(await acctSource.rotate(new Set(["tok-a"]))).toBeUndefined();
+
+    expect(oauthCalls).toEqual([]);
+    expect(loadAccountStore().activeAccountId).toBe("a@example.com");
+  }, 15_000);
+
+  it("pool opt-in restores concurrent reservation splitting and multi-account failover", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "b@example.com", access: "tok-b", refresh: "ref-b" },
+        { id: "c@example.com", access: "tok-c", refresh: "ref-c" },
+      ],
+      "a@example.com",
+    );
+    process.env.ANTIGRAVITY_ACCOUNT_ROUTING = "pool";
+
+    const store = new HealthStore(join(dir, "antigravity-account-health.json"));
+    const [k1, k2, k3] = await Promise.all([
+      new PersistentCredentialSource("gemini-4-hydrogen-low", store).current(),
+      new PersistentCredentialSource("gemini-4-hydrogen-low", store).current(),
+      new PersistentCredentialSource("gemini-4-hydrogen-low", store).current(),
+    ]);
+    expect(new Set([k1.token, k2.token, k3.token]).size).toBe(3);
+    expect(Object.keys(store.snapshot().reservations).length).toBe(3);
+  }, 15_000);
 });
