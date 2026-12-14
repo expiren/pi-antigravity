@@ -9,6 +9,7 @@ import {
   listAccounts,
   readAccountApiKeys,
   removeAccount,
+  setImageActiveAccount,
   type AccountAccess,
 } from "../auth/index.js";
 import { loadAccountStore } from "../auth/accounts.js";
@@ -24,14 +25,23 @@ import {
 import {
   ACCOUNT_ROUTING_MODES,
   DEFAULT_ACCOUNT_ROUTING,
+  IMAGE_ACCOUNT_ROUTING_MODES,
+  MAX_STICKY_HOPS_MAX,
+  MAX_STICKY_HOPS_MIN,
+  activeMaxStickyHopsEnvVar,
   activeRoutingEnvVar,
   listAccountRoutingOverrides,
+  resetRuntimeSettings,
   resolveAccountRouting,
+  resolveImageSettings,
   resolveMaxStickyHops,
   setAccountRoutingOverride,
   setGlobalAccountRouting,
+  setMaxStickyHops,
+  updateImageSettings,
   type AccountRoutingMode,
   type AccountRoutingSource,
+  type ImageAccountRoutingMode,
   type ResolvedAccountRouting,
 } from "../settings.js";
 import {
@@ -60,7 +70,7 @@ import {
 import { maskAccountLabel, maskEmail, redactSecrets } from "../utils/index.js";
 import { emitCommandOutput } from "./output.js";
 
-export type DashboardTabId = "accounts" | "models" | "tools" | "doctor";
+export type DashboardTabId = "accounts" | "models" | "tools" | "doctor" | "settings";
 
 export const DASHBOARD_TABS: readonly {
   id: DashboardTabId;
@@ -71,6 +81,7 @@ export const DASHBOARD_TABS: readonly {
   { id: "models", index: 2, label: "Models" },
   { id: "tools", index: 3, label: "Tools" },
   { id: "doctor", index: 4, label: "Doctor" },
+  { id: "settings", index: 5, label: "Settings" },
 ];
 
 export type DoctorSnapshot = {
@@ -83,6 +94,7 @@ export type DoctorSnapshot = {
   routingGlobalMode?: AccountRoutingMode;
   routingMaxStickyHops?: number;
   routingOverrides?: string[];
+  imageSettingsSummary?: string;
   enabledTools: string[];
   totalToolsCount: number;
   resolvedRuntimeModel: string;
@@ -123,6 +135,7 @@ export type DashboardActions = {
   onToggleAllTools?: () => void;
   onRefreshDoctor?: () => void;
   onRoutingChanged?: () => void;
+  onSettingsChanged?: () => void;
 };
 
 export type DashboardComponentOptions = {
@@ -186,6 +199,11 @@ export function buildDoctorSnapshot(
       maskEmail(matched?.email) || (id.includes("@") ? maskEmail(id) : "[redacted-account]");
     return `${maskedLabel}=${mode}`;
   });
+  const img = resolveImageSettings();
+  const imageSettingsSummary =
+    `routing=${img.imageAccountRouting}, switchOn429=${img.imageSwitchOnQuota ? "on" : "off"}, ` +
+    `retries=${img.imageRetriesPerAccount}, retryDelayMs=${img.imageRetryDelayMs}, ` +
+    `maxSwitches=${img.imageMaxAccountSwitches}, fallback=${img.imageAllowFallback ? "on" : "off"}`;
 
   return {
     provider: PROVIDER_ID,
@@ -197,6 +215,7 @@ export function buildDoctorSnapshot(
     routingGlobalMode: resolvedRouting.globalMode,
     routingMaxStickyHops,
     routingOverrides,
+    imageSettingsSummary,
     enabledTools,
     totalToolsCount: toolStates.length,
     resolvedRuntimeModel: d.resolvedRuntimeModel || "none",
@@ -242,6 +261,7 @@ export function formatDoctorReport(snapshot: DoctorSnapshot): string {
     `routingOverrides=${snapshot.routingOverrides?.length ?? 0}${
       snapshot.routingOverrides?.length ? ` (${snapshot.routingOverrides.join(",")})` : ""
     }`,
+    `imageSettings=${snapshot.imageSettingsSummary ?? "none"}`,
     `enabledTools=${snapshot.enabledTools.length}/${snapshot.totalToolsCount} (${snapshot.enabledTools.join(",") || "none"})`,
     ...(snapshot.latencyMs !== undefined ? [`lastLatencyMs=${snapshot.latencyMs}`] : []),
     `toolSchemaWarnings=${snapshot.toolSchemaWarnings}`,
@@ -255,7 +275,7 @@ export function formatDoctorReport(snapshot: DoctorSnapshot): string {
     `lastRecoveryFailureClass=${snapshot.lastRecoveryFailureClass ?? "none"}`,
     "transport=native-streamSimple",
     "runtimeCli=not-used",
-    "commands=/antigravity /antigravity models /antigravity tools /antigravity doctor /antigravity health [runtime-model]",
+    "commands=/antigravity /antigravity models /antigravity tools /antigravity doctor /antigravity settings /antigravity health [runtime-model]",
   ];
   return `Antigravity doctor\n${lines.join("\n")}`;
 }
@@ -515,6 +535,7 @@ export function formatDoctorTab(
     ["Account", `${snapshot.activeAccountLabel} (${snapshot.linkedAccountsCount} linked)`],
     ["Image account", snapshot.imageAccountLabel ?? "none"],
     ["Routing", routingSummary],
+    ["Image settings", snapshot.imageSettingsSummary ?? "none"],
     ["Tools", toolsSummary],
     ["Last model", snapshot.resolvedRuntimeModel],
     ["Model debug", snapshot.matchedModelDebug],
@@ -548,6 +569,186 @@ export function formatDoctorTab(
       return `  ${colorizer.dim(paddedLabel)}  ${val}`;
     })
     .join("\n");
+}
+
+export type SettingsRowId =
+  | "chatRoutingMode"
+  | "maxStickyHops"
+  | "imageAccountRouting"
+  | "imageSwitchOnQuota"
+  | "imageRetriesPerAccount"
+  | "imageRetryDelayMs"
+  | "imageMaxAccountSwitches"
+  | "imageAllowFallback"
+  | "imageActiveAccount";
+
+type SettingsRowItem = {
+  id: SettingsRowId;
+  section: "Chat Routing" | "Image Generation";
+  label: string;
+  value: string;
+  note?: string;
+};
+
+const IMAGE_RETRY_DELAY_PRESETS = [0, 500, 1000, 2000, 5000] as const;
+const IMAGE_MAX_SWITCHES_PRESETS = [0, 1, 2, 3, 5, 10, 20, 50] as const;
+
+function resolveImageAccountSettingLabel(): { text: string; pinned: boolean } {
+  try {
+    const store = loadAccountStore(true);
+    const active = store.activeAccountId ? store.accounts[store.activeAccountId] : undefined;
+    const pinned =
+      store.imageActiveAccountId && store.accounts[store.imageActiveAccountId]
+        ? store.accounts[store.imageActiveAccountId]
+        : undefined;
+    if (pinned && (!active || pinned.accountId !== active.accountId)) {
+      return { text: `${maskAccountLabel(pinned.accountId, pinned.email)} (pinned)`, pinned: true };
+    }
+    if (active) {
+      return {
+        text: `${maskAccountLabel(active.accountId, active.email)} (same as active)`,
+        pinned: false,
+      };
+    }
+  } catch {
+    // Fall through to none if store is unreadable.
+  }
+  return { text: "none", pinned: false };
+}
+
+export function buildSettingsRows(): SettingsRowItem[] {
+  const routing = resolveAccountRouting();
+  const routingEnv = activeRoutingEnvVar();
+  const hops = resolveMaxStickyHops();
+  const hopsEnv = activeMaxStickyHopsEnvVar();
+  const image = resolveImageSettings();
+  const imageAcct = resolveImageAccountSettingLabel();
+
+  return [
+    {
+      id: "chatRoutingMode",
+      section: "Chat Routing",
+      label: "Chat routing mode",
+      value: routing.globalMode,
+      ...(routingEnv ? { note: `(env: ${routingEnv.name}=${routing.mode})` } : {}),
+    },
+    {
+      id: "maxStickyHops",
+      section: "Chat Routing",
+      label: "Chat max account switches",
+      value: String(hops),
+      ...(hopsEnv ? { note: `(env: ${hopsEnv.name})` } : {}),
+    },
+    {
+      id: "imageAccountRouting",
+      section: "Image Generation",
+      label: "Image account routing",
+      value: image.imageAccountRouting,
+    },
+    {
+      id: "imageSwitchOnQuota",
+      section: "Image Generation",
+      label: "Image switch on 429 / quota",
+      value: image.imageSwitchOnQuota ? "ON" : "OFF",
+    },
+    {
+      id: "imageRetriesPerAccount",
+      section: "Image Generation",
+      label: "Image retries per account",
+      value: String(image.imageRetriesPerAccount),
+    },
+    {
+      id: "imageRetryDelayMs",
+      section: "Image Generation",
+      label: "Image retry delay",
+      value: `${image.imageRetryDelayMs}ms`,
+    },
+    {
+      id: "imageMaxAccountSwitches",
+      section: "Image Generation",
+      label: "Image max account switches",
+      value: String(image.imageMaxAccountSwitches),
+    },
+    {
+      id: "imageAllowFallback",
+      section: "Image Generation",
+      label: "Image allow model fallback",
+      value: image.imageAllowFallback ? "ON" : "OFF",
+    },
+    {
+      id: "imageActiveAccount",
+      section: "Image Generation",
+      label: "Image active account",
+      value: imageAcct.text,
+      ...(imageAcct.pinned ? { note: "Enter to reset" } : {}),
+    },
+  ];
+}
+
+export function formatSettingsTab(options?: {
+  selectedIndex?: number;
+  maxRows?: number;
+  colorizer?: DashboardColorizer;
+  theme?: ThemeLike;
+}): string {
+  const colorizer = options?.colorizer || plainDashboardColorizer;
+  const th = options?.theme;
+  const rows = buildSettingsRows();
+  const clampedIndex = Math.max(0, Math.min(options?.selectedIndex ?? 0, rows.length - 1));
+  const maxRows = options?.maxRows;
+  let start = 0;
+  let end = rows.length;
+  if (maxRows !== undefined && maxRows > 0 && rows.length > maxRows) {
+    const half = Math.floor(maxRows / 2);
+    start = Math.max(0, Math.min(clampedIndex - half, rows.length - maxRows));
+    end = start + maxRows;
+  }
+  const visible = rows.slice(start, end);
+  const labelWidth = 28;
+  const lines: string[] = [];
+
+  if (start > 0) {
+    lines.push(colorizer.dim(`  ↑ ${start} more setting${start === 1 ? "" : "s"} above`));
+  }
+
+  let currentSection: string | undefined;
+  for (let i = 0; i < visible.length; i++) {
+    const rowIndex = start + i;
+    const item = visible[i];
+    if (item.section !== currentSection) {
+      if (currentSection !== undefined) lines.push("");
+      currentSection = item.section;
+      lines.push(th ? th.bold(th.fg("accent", item.section)) : item.section);
+    }
+    const isSelected = options?.selectedIndex !== undefined && rowIndex === clampedIndex;
+    const cursor = isSelected ? colorizer.cursor("▸ ") : "  ";
+    const paddedLabel = item.label.padEnd(labelWidth);
+    const styledLabel = isSelected
+      ? colorizer.accountName(paddedLabel, true)
+      : colorizer.dim(paddedLabel);
+    const styledValue =
+      item.value === "ON"
+        ? th
+          ? th.fg("success", item.value)
+          : item.value
+        : item.value === "OFF"
+          ? colorizer.dim(item.value)
+          : colorizer.modelName(item.value);
+    const noteText = item.note ? `  ${colorizer.dim(item.note)}` : "";
+    lines.push(`${cursor}${styledLabel}  ${styledValue}${noteText}`);
+  }
+
+  const remainingBelow = rows.length - end;
+  if (remainingBelow > 0) {
+    lines.push(
+      colorizer.dim(`  ↓ ${remainingBelow} more setting${remainingBelow === 1 ? "" : "s"} below`),
+    );
+  }
+  return lines.join("\n");
+}
+
+export function formatSettingsReport(): string {
+  return `Antigravity settings\n\n${formatSettingsTab()}`;
 }
 
 type RoutingSelectionAction =
@@ -655,9 +856,10 @@ export class AntigravityDashboardComponent {
   private modelsRefreshing = false;
   private tools: AntigravityToolState[];
   private selectedToolIndex = 0;
+  private selectedSettingIndex = 0;
   private doctorSnapshot: DoctorSnapshot;
-  private statusToast?: DashboardStatusToast;
   private actions: DashboardActions;
+  private statusToast?: DashboardStatusToast;
   private theme: ThemeLike;
   private keybindings: KeybindingsManager;
   private onDone: (result: DashboardResult) => void;
@@ -812,7 +1014,7 @@ export class AntigravityDashboardComponent {
       return;
     }
 
-    // Tab navigation: Tab / Shift+Tab / Left / Right / h / l / 1-4
+    // Tab navigation: Tab / Shift+Tab / Left / Right / h / l / 1-5
     if (matchesKey(data, "tab") || matchesKey(data, "right") || matchesKey(data, "l")) {
       this.cycleTab(1);
       return;
@@ -837,6 +1039,10 @@ export class AntigravityDashboardComponent {
       this.setTab("doctor");
       return;
     }
+    if (matchesKey(data, "5")) {
+      this.setTab("settings");
+      return;
+    }
 
     if (this.activeTab === "accounts") {
       this.handleAccountsInput(data);
@@ -852,6 +1058,10 @@ export class AntigravityDashboardComponent {
     }
     if (this.activeTab === "doctor") {
       this.handleDoctorInput(data);
+      return;
+    }
+    if (this.activeTab === "settings") {
+      this.handleSettingsInput(data);
     }
   }
 
@@ -924,6 +1134,44 @@ export class AntigravityDashboardComponent {
         selectedOptionIndex: 0,
       };
       this.invalidate();
+      return;
+    }
+
+    if (matchesKey(data, "i")) {
+      if (isKeyRepeat(data)) return;
+      const selected = this.rows[this.selectedIndex];
+      if (!selected) return;
+      this.confirmDeleteIndex = undefined;
+      try {
+        const currentImageId = loadAccountStore(true).imageActiveAccountId;
+        if (currentImageId === selected.accountId) {
+          setImageActiveAccount(undefined);
+          this.statusToast = {
+            text: "✓ Reset image account to active account",
+            tone: "success",
+          };
+        } else {
+          const nextId = setImageActiveAccount(selected.accountId);
+          this.statusToast = nextId
+            ? {
+                text: `✓ Image account pinned to ${selected.shortLabel} (chat stays on active)`,
+                tone: "success",
+              }
+            : {
+                text: `Image account follows active account (${selected.shortLabel})`,
+                tone: "info",
+              };
+        }
+        this.doctorSnapshot = buildDoctorSnapshot();
+        this.invalidate();
+        this.actions.onSettingsChanged?.();
+      } catch (error) {
+        this.statusToast = {
+          text: `Image account update failed: ${safeDashboardError(error)}`,
+          tone: "warning",
+        };
+        this.invalidate();
+      }
       return;
     }
 
@@ -1202,6 +1450,173 @@ export class AntigravityDashboardComponent {
     }
   }
 
+  private adjustSelectedSetting(action: "confirm" | "inc" | "dec"): void {
+    const rows = buildSettingsRows();
+    const target = rows[this.selectedSettingIndex];
+    if (!target) return;
+
+    const cycle = <T,>(items: readonly T[], current: T, delta: 1 | -1): T => {
+      const idx = items.indexOf(current);
+      const base = idx >= 0 ? idx : 0;
+      return items[(base + delta + items.length) % items.length];
+    };
+
+    try {
+      if (target.id === "chatRoutingMode") {
+        const current = resolveAccountRouting().globalMode;
+        const delta: 1 | -1 = action === "dec" ? -1 : 1;
+        const next = cycle(ACCOUNT_ROUTING_MODES, current, delta);
+        setGlobalAccountRouting(next, { clearOverrides: true });
+        const envInfo = activeRoutingEnvVar();
+        this.statusToast = envInfo
+          ? {
+              text: `✓ Saved global=${next} (${envInfo.name} takes precedence until unset)`,
+              tone: "warning",
+            }
+          : {
+              text: `✓ Chat routing set to ${next} (overrides cleared)`,
+              tone: "success",
+            };
+      } else if (target.id === "maxStickyHops") {
+        const current = resolveMaxStickyHops();
+        const next =
+          action === "inc"
+            ? Math.min(MAX_STICKY_HOPS_MAX, current + 1)
+            : action === "dec"
+              ? Math.max(MAX_STICKY_HOPS_MIN, current - 1)
+              : (current + 1) % (MAX_STICKY_HOPS_MAX + 1);
+        setMaxStickyHops(next);
+        const envInfo = activeMaxStickyHopsEnvVar();
+        this.statusToast = envInfo
+          ? {
+              text: `✓ Saved maxStickyHops=${next} (${envInfo.name} takes precedence until unset)`,
+              tone: "warning",
+            }
+          : { text: `✓ Chat max account switches set to ${next}`, tone: "success" };
+      } else if (target.id === "imageAccountRouting") {
+        const current = resolveImageSettings().imageAccountRouting;
+        const delta: 1 | -1 = action === "dec" ? -1 : 1;
+        const next: ImageAccountRoutingMode = cycle(IMAGE_ACCOUNT_ROUTING_MODES, current, delta);
+        updateImageSettings({ imageAccountRouting: next });
+        this.statusToast = { text: `✓ Image account routing set to ${next}`, tone: "success" };
+      } else if (target.id === "imageSwitchOnQuota") {
+        const next = !resolveImageSettings().imageSwitchOnQuota;
+        updateImageSettings({ imageSwitchOnQuota: next });
+        this.statusToast = {
+          text: `✓ Image switch on 429 / quota: ${next ? "ON" : "OFF"}`,
+          tone: "success",
+        };
+      } else if (target.id === "imageRetriesPerAccount") {
+        const current = resolveImageSettings().imageRetriesPerAccount;
+        const next =
+          action === "inc"
+            ? Math.min(5, current + 1)
+            : action === "dec"
+              ? Math.max(0, current - 1)
+              : (current + 1) % 6;
+        updateImageSettings({ imageRetriesPerAccount: next });
+        this.statusToast = { text: `✓ Image retries per account set to ${next}`, tone: "success" };
+      } else if (target.id === "imageRetryDelayMs") {
+        const current = resolveImageSettings().imageRetryDelayMs;
+        let next: number;
+        if (action === "inc") {
+          next = Math.min(30_000, current + 500);
+        } else if (action === "dec") {
+          next = Math.max(0, current - 500);
+        } else {
+          const higher = IMAGE_RETRY_DELAY_PRESETS.find((p) => p > current);
+          next = higher !== undefined ? higher : IMAGE_RETRY_DELAY_PRESETS[0];
+        }
+        updateImageSettings({ imageRetryDelayMs: next });
+        this.statusToast = { text: `✓ Image retry delay set to ${next}ms`, tone: "success" };
+      } else if (target.id === "imageMaxAccountSwitches") {
+        const current = resolveImageSettings().imageMaxAccountSwitches;
+        let next: number;
+        if (action === "inc") {
+          next = Math.min(50, current + 1);
+        } else if (action === "dec") {
+          next = Math.max(0, current - 1);
+        } else {
+          const higher = IMAGE_MAX_SWITCHES_PRESETS.find((p) => p > current);
+          next = higher !== undefined ? higher : IMAGE_MAX_SWITCHES_PRESETS[0];
+        }
+        updateImageSettings({ imageMaxAccountSwitches: next });
+        this.statusToast = {
+          text: `✓ Image max account switches set to ${next}`,
+          tone: "success",
+        };
+      } else if (target.id === "imageAllowFallback") {
+        const next = !resolveImageSettings().imageAllowFallback;
+        updateImageSettings({ imageAllowFallback: next });
+        this.statusToast = {
+          text: `✓ Image allow model fallback: ${next ? "ON" : "OFF"}`,
+          tone: "success",
+        };
+      } else if (target.id === "imageActiveAccount" && action === "confirm") {
+        const currentImageId = loadAccountStore(true).imageActiveAccountId;
+        setImageActiveAccount(undefined);
+        this.statusToast = currentImageId
+          ? { text: "✓ Image account reset to active account", tone: "success" }
+          : { text: "Image account already follows active account", tone: "info" };
+      }
+      this.syncRoutingState(true);
+      this.doctorSnapshot = buildDoctorSnapshot();
+      this.invalidate();
+      this.actions.onSettingsChanged?.();
+    } catch (error) {
+      this.statusToast = {
+        text: `Setting update failed: ${safeDashboardError(error)}`,
+        tone: "warning",
+      };
+      this.invalidate();
+    }
+  }
+
+  private handleSettingsInput(data: string): void {
+    const rows = buildSettingsRows();
+    if (rows.length === 0) return;
+
+    if (this.keybindings.matches(data, "tui.select.up") || matchesKey(data, "k")) {
+      this.selectedSettingIndex = (this.selectedSettingIndex - 1 + rows.length) % rows.length;
+      this.invalidate();
+      return;
+    }
+
+    if (this.keybindings.matches(data, "tui.select.down") || matchesKey(data, "j")) {
+      this.selectedSettingIndex = (this.selectedSettingIndex + 1) % rows.length;
+      this.invalidate();
+      return;
+    }
+
+    if (matchesKey(data, "space") || this.keybindings.matches(data, "tui.select.confirm")) {
+      this.adjustSelectedSetting("confirm");
+      return;
+    }
+
+    if (data === "+" || data === "=" || data === "]") {
+      this.adjustSelectedSetting("inc");
+      return;
+    }
+
+    if (data === "-" || data === "[") {
+      this.adjustSelectedSetting("dec");
+      return;
+    }
+
+    if (data === "R" || matchesKey(data, "shift+r")) {
+      if (isKeyRepeat(data)) return;
+      resetRuntimeSettings();
+      this.syncRoutingState(true);
+      this.doctorSnapshot = buildDoctorSnapshot();
+      this.statusToast = {
+        text: "✓ Reset chat and image settings to defaults",
+        tone: "success",
+      };
+      this.invalidate();
+      this.actions.onSettingsChanged?.();
+    }
+  }
+
   private renderTabBar(): string {
     const th = this.theme;
     const title = th.bold(th.fg("accent", "Antigravity Control Center"));
@@ -1223,22 +1638,28 @@ export class AntigravityDashboardComponent {
       }
       return th.fg(
         "dim",
-        "↑↓/PgUpDn Move · Enter Switch · m Routing · r Refresh · d Unlink · Tab/←→/1-4 Switch tab · Esc Quit",
+        "↑↓/PgUpDn Move · Enter Switch · m Routing · i ImgAcct · r Refresh · d Unlink · Tab/←→/1-5 Switch tab · Esc Quit",
       );
     }
     if (this.activeTab === "models") {
       return th.fg(
         "dim",
-        "↑↓ Move · r/Enter Refresh catalog · a All/Common · Tab/←→/1-4 Switch tab · Esc Quit",
+        "↑↓ Move · r/Enter Refresh catalog · a All/Common · Tab/←→/1-5 Switch tab · Esc Quit",
       );
     }
     if (this.activeTab === "tools") {
       return th.fg(
         "dim",
-        "↑↓ Move · Space/Enter Toggle · a Select/Deselect all · Tab/←→/1-4 Switch tab · Esc Quit",
+        "↑↓ Move · Space/Enter Toggle · a Select/Deselect all · Tab/←→/1-5 Switch tab · Esc Quit",
       );
     }
-    return th.fg("dim", "r/Enter Refresh · Tab/←→/1-4 Switch tab · Esc Quit");
+    if (this.activeTab === "settings") {
+      return th.fg(
+        "dim",
+        "↑↓ Move · Space/Enter Toggle/Cycle · +/- Adjust · Shift+R Reset defaults · Tab/←→/1-5 Switch tab · Esc Quit",
+      );
+    }
+    return th.fg("dim", "r/Enter Refresh · Tab/←→/1-5 Switch tab · Esc Quit");
   }
 
   private resolveTerminalRows(): number | undefined {
@@ -1336,8 +1757,20 @@ export class AntigravityDashboardComponent {
         colorizer,
         theme: th,
       });
-    } else {
+    } else if (this.activeTab === "doctor") {
       body = formatDoctorTab(this.doctorSnapshot, {
+        colorizer,
+        theme: th,
+      });
+    } else {
+      const hasToastLine = Boolean(this.statusToast);
+      const footerLineCount = 4 + (hasToastLine ? 1 : 0);
+      const overhead = 4 + footerLineCount + 5; // section headers + optional scroll indicators
+      const maxRows =
+        currentTermRows !== undefined ? Math.max(1, currentTermRows - overhead) : undefined;
+      body = formatSettingsTab({
+        selectedIndex: this.selectedSettingIndex,
+        maxRows,
         colorizer,
         theme: th,
       });
@@ -1755,6 +2188,10 @@ async function runInteractiveDashboard(
             requestRender?.();
           },
           onRoutingChanged: () => {
+            component?.updateDoctor(buildDoctorSnapshot(options?.pi));
+            requestRender?.();
+          },
+          onSettingsChanged: () => {
             component?.updateDoctor(buildDoctorSnapshot(options?.pi));
             requestRender?.();
           },

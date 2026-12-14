@@ -25,6 +25,7 @@ export {
   removeAccount,
   rolloverActiveAccount,
   rolloverActiveAccountDetails,
+  setImageActiveAccount,
   updateRememberedAccount,
   waitForPendingBootstrap,
 } from "./accounts.js";

@@ -654,6 +654,23 @@ export async function activateAccount(selector: string): Promise<StoredAccount> 
   return account;
 }
 
+export function setImageActiveAccount(selector?: string): string | undefined {
+  const store = loadAccountStore(true);
+  const trimmed = selector?.trim();
+  if (!trimmed) {
+    store.imageActiveAccountId = undefined;
+    saveAccountStore(store);
+    return undefined;
+  }
+  const accountId = findAccountId(store, trimmed) ?? (store.accounts[trimmed] ? trimmed : undefined);
+  if (!accountId || !store.accounts[accountId]) {
+    throw new Error(`Antigravity account not found: ${selector}`);
+  }
+  store.imageActiveAccountId = accountId === store.activeAccountId ? undefined : accountId;
+  saveAccountStore(store);
+  return store.imageActiveAccountId;
+}
+
 export async function removeAccount(selector: string): Promise<StoredAccount | undefined> {
   syncCurrentAuth();
   const store = loadAccountStore();
@@ -789,7 +806,8 @@ export async function rolloverActiveAccountDetails(
       }
     }
 
-    const hopBudget = Math.max(1, Math.min(5, options?.maxHops ?? resolveMaxStickyHops()));
+    const requestedHops = options?.maxHops ?? resolveMaxStickyHops();
+    const hopBudget = Math.max(0, Math.min(50, Math.trunc(requestedHops)));
     let attempts = 0;
 
     while (attempts < hopBudget) {

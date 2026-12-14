@@ -12,19 +12,22 @@ import {
 	buildDoctorSnapshot,
 	emitCommandOutput,
 	formatDoctorReport,
+	formatSettingsReport,
 	formatToolsReport,
 	refreshModelCatalog,
 	runAccountsDashboard,
 } from "../ui/index.js";
 import { redactSecrets } from "../utils/index.js";
 
-const ROOT_HELP = "Usage: /antigravity [models | tools | doctor | health [runtime-model]]";
+const ROOT_HELP =
+	"Usage: /antigravity [models | tools | doctor | settings | health [runtime-model]]";
 
 export type AntigravitySubcommand =
 	| { action: "dashboard" }
 	| { action: "models"; all: boolean }
 	| { action: "tools" }
 	| { action: "doctor" }
+	| { action: "settings" }
 	| { action: "health"; model?: string }
 	| { action: "invalid"; message: string };
 
@@ -36,6 +39,7 @@ export function parseAntigravitySubcommand(args: string): AntigravitySubcommand 
 	if (keyword === "models") return { action: "models", all: /\ball\b/i.test(rest.join(" ")) };
 	if (keyword === "tools") return { action: "tools" };
 	if (keyword === "doctor") return { action: "doctor" };
+	if (keyword === "settings") return { action: "settings" };
 	if (keyword === "health") return { action: "health", model: rest[0] };
 	return { action: "invalid", message: ROOT_HELP };
 }
@@ -88,6 +92,11 @@ const SUBCOMMANDS = [
 	{ value: "tools", label: "tools", description: "Show managed Antigravity tools" },
 	{ value: "doctor", label: "doctor", description: "Show sanitized provider diagnostics" },
 	{
+		value: "settings",
+		label: "settings",
+		description: "Configure chat and image routing/retry settings",
+	},
+	{
 		value: "health",
 		label: "health",
 		description: "Read persisted model quota health without provider calls",
@@ -122,7 +131,9 @@ export function registerAntigravityCommands(pi: ExtensionAPI): void {
 						? "tools"
 						: parsed.action === "doctor"
 							? "doctor"
-							: "accounts";
+							: parsed.action === "settings"
+								? "settings"
+								: "accounts";
 			await runAccountsDashboard(ctx, {
 				initialTab,
 				showAllModels: parsed.action === "models" ? parsed.all : false,
@@ -136,12 +147,15 @@ export function registerAntigravityCommands(pi: ExtensionAPI): void {
 			emitCommandOutput(ctx, formatToolsReport(getAntigravityToolStates()));
 		} else if (parsed.action === "doctor") {
 			emitCommandOutput(ctx, formatDoctorReport(buildDoctorSnapshot(pi, activeHealthModel(ctx))));
+		} else if (parsed.action === "settings") {
+			emitCommandOutput(ctx, formatSettingsReport());
 		} else {
 			await runAccountsDashboard(ctx, { pi });
 		}
 	};
 	pi.registerCommand("antigravity", {
-		description: "Antigravity control center (models | tools | doctor | health [runtime-model])",
+		description:
+			"Antigravity control center (models | tools | doctor | settings | health [runtime-model])",
 		getArgumentCompletions: (prefix) => {
 			const needle = prefix.trimStart().toLowerCase();
 			return SUBCOMMANDS.filter((item) => item.value.startsWith(needle));

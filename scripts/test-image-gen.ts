@@ -31,7 +31,12 @@ import {
 } from "../src/image/index.js";
 import { ANTIGRAVITY_IMAGE_API } from "../src/models/image-catalog.js";
 import { PersistentCredentialSource } from "../src/runtime/persistent-credential-source.js";
-import { setGlobalAccountRouting } from "../src/settings.js";
+import {
+  resetRuntimeSettings,
+  setGlobalAccountRouting,
+  setMaxStickyHops,
+  updateImageSettings,
+} from "../src/settings.js";
 import { _setImageRetryDelayMs, registerAntigravityTools } from "../src/tools/index.js";
 import { buildDoctorSnapshot, formatDoctorReport, formatDoctorTab } from "../src/ui/dashboard.js";
 function fail(message: string): never {
@@ -1491,6 +1496,278 @@ async function main() {
           `active-only stayed pinned to alice without rotating: ${activeOnlyTokens.join(",")}`,
         );
       }
+
+      // Bare 429 ("Resource has been exhausted") switches imageActiveAccountId cleanly in sticky-separate mode,
+      // honoring imageRetriesPerAccount, imageSwitchOnQuota, imageMaxAccountSwitches, imageAccountRouting, and imageAllowFallback.
+      const seedFourAccounts = async () => {
+        resetRuntimeSettings();
+        setGlobalAccountRouting("sticky-failover");
+        await rm(join(imgIsolationDir, "antigravity-account-health.json"), { force: true });
+        await writeFile(
+          join(imgIsolationDir, "pi-antigravity.json"),
+          JSON.stringify({
+            version: 1,
+            activeAccountId: "alice@example.com",
+            accountRouting: "sticky-failover",
+            accounts: {
+              "alice@example.com": {
+                accountId: "alice@example.com",
+                email: "alice@example.com",
+                access: "tok-a",
+                refresh: "ref-a",
+                expires: Date.now() + 3_600_000,
+                projectId: "proj-a",
+                addedAt: 1,
+                lastUsedAt: 4,
+              },
+              "bob@example.com": {
+                accountId: "bob@example.com",
+                email: "bob@example.com",
+                access: "tok-b",
+                refresh: "ref-b",
+                expires: Date.now() + 3_600_000,
+                projectId: "proj-b",
+                addedAt: 2,
+                lastUsedAt: 3,
+              },
+              "carol@example.com": {
+                accountId: "carol@example.com",
+                email: "carol@example.com",
+                access: "tok-c",
+                refresh: "ref-c",
+                expires: Date.now() + 3_600_000,
+                projectId: "proj-c",
+                addedAt: 3,
+                lastUsedAt: 2,
+              },
+              "dave@example.com": {
+                accountId: "dave@example.com",
+                email: "dave@example.com",
+                access: "tok-d",
+                refresh: "ref-d",
+                expires: Date.now() + 3_600_000,
+                projectId: "proj-d",
+                addedAt: 4,
+                lastUsedAt: 1,
+              },
+            },
+          }),
+        );
+        await writeFile(
+          join(imgIsolationDir, "auth.json"),
+          JSON.stringify({
+            antigravity: {
+              type: "oauth",
+              email: "alice@example.com",
+              access: "tok-a",
+              refresh: "ref-a",
+              expires: Date.now() + 3_600_000,
+              projectId: "proj-a",
+            },
+          }),
+        );
+        clearAccountSessionCache();
+      };
+
+      const bare429Body = JSON.stringify({
+        error: {
+          code: 429,
+          message: "Resource has been exhausted (e.g. check quota).",
+          status: "RESOURCE_EXHAUSTED",
+        },
+      });
+
+      // 1) Default (sticky-separate, switchOnQuota=true, retries=1): retries once on alice, then switches imageActiveAccountId -> bob.
+      await seedFourAccounts();
+      const bareTokens: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        bareTokens.push(tok);
+        if (tok === "tok-a") return new Response(bare429Body, { status: 429 });
+        return new Response(imageSse(png) + "data: [DONE]\n", { status: 200 });
+      };
+      await imageTool.execute(
+        "call-bare-429-default",
+        { prompt: "bare 429 default", path: "bare-default.png" },
+        undefined,
+        undefined,
+        isoCtx,
+      );
+      assert(
+        bareTokens.join(",") === "tok-a,tok-a,tok-b" &&
+          loadAccountStore(true).activeAccountId === "alice@example.com" &&
+          loadAccountStore(true).imageActiveAccountId === "bob@example.com",
+        `bare 429 retried once on alice then switched imageActiveAccountId to bob: ${bareTokens.join(",")}`,
+      );
+
+      // 2) imageRetriesPerAccount = 0: switches immediately on first bare 429 (no same-account retry).
+      await seedFourAccounts();
+      updateImageSettings({ imageRetriesPerAccount: 0 });
+      const zeroRetryTokens: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        zeroRetryTokens.push(tok);
+        if (tok === "tok-a") return new Response(bare429Body, { status: 429 });
+        return new Response(imageSse(png) + "data: [DONE]\n", { status: 200 });
+      };
+      await imageTool.execute(
+        "call-bare-429-zero-retry",
+        { prompt: "zero retry", path: "zero-retry.png" },
+        undefined,
+        undefined,
+        isoCtx,
+      );
+      assert(
+        zeroRetryTokens.join(",") === "tok-a,tok-b",
+        `imageRetriesPerAccount=0 switched immediately: ${zeroRetryTokens.join(",")}`,
+      );
+
+      // 3) imageRetriesPerAccount = 2, imageSwitchOnQuota = false: retries twice on alice, NEVER switches to bob.
+      await seedFourAccounts();
+      updateImageSettings({ imageRetriesPerAccount: 2, imageSwitchOnQuota: false });
+      const noSwitchTokens: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        noSwitchTokens.push(tok);
+        return new Response(bare429Body, { status: 429 });
+      };
+      try {
+        await imageTool.execute(
+          "call-no-switch-quota",
+          { prompt: "no switch", path: "no-switch.png" },
+          undefined,
+          undefined,
+          isoCtx,
+        );
+        fail("expected imageSwitchOnQuota=false to throw on 429");
+      } catch {
+        assert(
+          noSwitchTokens.join(",") === "tok-a,tok-a,tok-a" &&
+            loadAccountStore(true).imageActiveAccountId === undefined,
+          `imageSwitchOnQuota=false ran 3 attempts on alice without rotating: ${noSwitchTokens.join(",")}`,
+        );
+      }
+
+      // 4) imageMaxAccountSwitches = 0 performs 0 switches; imageMaxAccountSwitches = 3 exceeds chat maxStickyHops = 2.
+      await seedFourAccounts();
+      updateImageSettings({ imageRetriesPerAccount: 0, imageMaxAccountSwitches: 0 });
+      const zeroSwitchTokens: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        zeroSwitchTokens.push(tok);
+        return new Response(bare429Body, { status: 429 });
+      };
+      try {
+        await imageTool.execute(
+          "call-zero-switches",
+          { prompt: "zero switches", path: "zero-switches.png" },
+          undefined,
+          undefined,
+          isoCtx,
+        );
+        fail("expected imageMaxAccountSwitches=0 to fail without switching");
+      } catch {
+        assert(
+          zeroSwitchTokens.join(",") === "tok-a",
+          `imageMaxAccountSwitches=0 performed zero rotations: ${zeroSwitchTokens.join(",")}`,
+        );
+      }
+
+      await seedFourAccounts();
+      setMaxStickyHops(2);
+      updateImageSettings({ imageRetriesPerAccount: 0, imageMaxAccountSwitches: 3 });
+      const threeSwitchTokens: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        threeSwitchTokens.push(tok);
+        if (tok === "tok-d") {
+          return new Response(imageSse(png) + "data: [DONE]\n", { status: 200 });
+        }
+        return new Response(bare429Body, { status: 429 });
+      };
+      await imageTool.execute(
+        "call-three-switches",
+        { prompt: "three switches", path: "three-switches.png" },
+        undefined,
+        undefined,
+        isoCtx,
+      );
+      assert(
+        threeSwitchTokens.join(",") === "tok-a,tok-b,tok-c,tok-d" &&
+          loadAccountStore(true).imageActiveAccountId === "dave@example.com" &&
+          loadAccountStore(true).activeAccountId === "alice@example.com",
+        `imageMaxAccountSwitches=3 rolled across 4 accounts independently of chat maxStickyHops=2: ${threeSwitchTokens.join(",")}`,
+      );
+
+      // 5) imageAccountRouting = "active-only" stays pinned to activeAccountId even when global routing is sticky-failover.
+      await seedFourAccounts();
+      updateImageSettings({ imageAccountRouting: "active-only", imageRetriesPerAccount: 0 });
+      const imgActiveOnlyTokens: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        imgActiveOnlyTokens.push(tok);
+        return new Response(bare429Body, { status: 429 });
+      };
+      try {
+        await imageTool.execute(
+          "call-img-setting-active-only",
+          { prompt: "img setting active-only", path: "img-active-only.png" },
+          undefined,
+          undefined,
+          isoCtx,
+        );
+        fail("expected imageAccountRouting=active-only to throw");
+      } catch {
+        assert(
+          imgActiveOnlyTokens.join(",") === "tok-a",
+          `imageAccountRouting=active-only pinned to alice: ${imgActiveOnlyTokens.join(",")}`,
+        );
+      }
+
+      // 6) imageAccountRouting = "shared" rotates activeAccountId + auth.json on quota exhaustion.
+      await seedFourAccounts();
+      updateImageSettings({ imageAccountRouting: "shared", imageRetriesPerAccount: 0 });
+      globalThis.fetch = async (_input, init) => {
+        const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        if (tok === "tok-a") return new Response(bare429Body, { status: 429 });
+        return new Response(imageSse(png) + "data: [DONE]\n", { status: 200 });
+      };
+      await imageTool.execute(
+        "call-img-shared",
+        { prompt: "shared routing", path: "shared.png" },
+        undefined,
+        undefined,
+        isoCtx,
+      );
+      assert(
+        loadAccountStore(true).activeAccountId === "bob@example.com",
+        "imageAccountRouting=shared updated activeAccountId on rollover",
+      );
+
+      // 7) imageAllowFallback = true enables fallback without params.allowFallback; default remains false.
+      await seedFourAccounts();
+      updateImageSettings({ imageAllowFallback: true, imageRetriesPerAccount: 0 });
+      const fallbackModels: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+        fallbackModels.push(parsed.model ?? "");
+        if (parsed.model === "gemini-nano-banana-3") {
+          return new Response("Not found", { status: 404 });
+        }
+        return new Response(imageSse(png) + "data: [DONE]\n", { status: 200 });
+      };
+      const fbRes = await imageTool.execute(
+        "call-img-setting-fallback",
+        { prompt: "settings fallback", path: "settings-fb.png" },
+        undefined,
+        undefined,
+        isoCtx,
+      );
+      assert(
+        fallbackModels.join(",") === "gemini-nano-banana-3,gemini-3.1-flash-image" &&
+          (fbRes.details as Record<string, unknown>).model === "gemini-3.1-flash-image",
+        `imageAllowFallback=true enabled fallback: ${fallbackModels.join(",")}`,
+      );
     } finally {
       await rm(imgIsolationDir, { recursive: true, force: true });
     }

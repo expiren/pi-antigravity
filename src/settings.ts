@@ -55,37 +55,114 @@ function writeSettings(path: string, settings: Settings): void {
   }
 }
 
+export const MAX_STICKY_HOPS_MIN = 0;
+export const MAX_STICKY_HOPS_MAX = 20;
+export const DEFAULT_MAX_STICKY_HOPS = 2;
+
+export const IMAGE_ACCOUNT_ROUTING_MODES = ["sticky-separate", "shared", "active-only"] as const;
+export type ImageAccountRoutingMode = (typeof IMAGE_ACCOUNT_ROUTING_MODES)[number];
+
+export type ImageRuntimeSettings = {
+  imageAccountRouting: ImageAccountRoutingMode;
+  imageSwitchOnQuota: boolean;
+  imageRetriesPerAccount: number;
+  imageRetryDelayMs: number;
+  imageMaxAccountSwitches: number;
+  imageAllowFallback: boolean;
+};
+
+export const DEFAULT_IMAGE_SETTINGS: Readonly<ImageRuntimeSettings> = {
+  imageAccountRouting: "sticky-separate",
+  imageSwitchOnQuota: true,
+  imageRetriesPerAccount: 1,
+  imageRetryDelayMs: 1000,
+  imageMaxAccountSwitches: 5,
+  imageAllowFallback: false,
+};
+
+function parseBoundedInt(value: unknown, min: number, max: number): number | undefined {
+  let num: number;
+  if (typeof value === "number") {
+    num = value;
+  } else if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    num = Number(value.trim());
+  } else {
+    return undefined;
+  }
+  if (!Number.isFinite(num)) return undefined;
+  return Math.max(min, Math.min(max, Math.trunc(num)));
+}
+
+export function parseImageAccountRoutingMode(value: unknown): ImageAccountRoutingMode | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  for (const mode of IMAGE_ACCOUNT_ROUTING_MODES) {
+    if (mode === normalized) return mode;
+  }
+  return undefined;
+}
+
 function sanitizeRoutingFields(settings: Settings): Settings {
-  const hasRouting = settings.accountRouting !== undefined;
-  const hasOverrides = settings.accountRoutingOverrides !== undefined;
-  const hasImageActive = settings.imageActiveAccountId !== undefined;
-  if (!hasRouting && !hasOverrides && !hasImageActive) return settings;
+  const hasAny =
+    settings.accountRouting !== undefined ||
+    settings.accountRoutingOverrides !== undefined ||
+    settings.imageActiveAccountId !== undefined ||
+    settings.maxStickyHops !== undefined ||
+    settings.imageAccountRouting !== undefined ||
+    settings.imageSwitchOnQuota !== undefined ||
+    settings.imageRetriesPerAccount !== undefined ||
+    settings.imageRetryDelayMs !== undefined ||
+    settings.imageMaxAccountSwitches !== undefined ||
+    settings.imageAllowFallback !== undefined;
+  if (!hasAny) return settings;
 
   const next = { ...settings };
-  if (hasRouting) {
+  if (next.accountRouting !== undefined) {
     const parsedGlobal = parseAccountRoutingMode(next.accountRouting);
-    if (parsedGlobal) {
-      next.accountRouting = parsedGlobal;
-    } else {
-      delete next.accountRouting;
-    }
+    if (parsedGlobal) next.accountRouting = parsedGlobal;
+    else delete next.accountRouting;
   }
-  if (hasOverrides) {
+  if (next.accountRoutingOverrides !== undefined) {
     const parsedOverrides = parseAccountRoutingOverrides(next.accountRoutingOverrides);
-    if (Object.keys(parsedOverrides).length > 0) {
-      next.accountRoutingOverrides = parsedOverrides;
-    } else {
-      delete next.accountRoutingOverrides;
-    }
+    if (Object.keys(parsedOverrides).length > 0) next.accountRoutingOverrides = parsedOverrides;
+    else delete next.accountRoutingOverrides;
   }
-  if (hasImageActive) {
+  if (next.imageActiveAccountId !== undefined) {
     const trimmed =
       typeof next.imageActiveAccountId === "string" ? next.imageActiveAccountId.trim() : "";
-    if (trimmed) {
-      next.imageActiveAccountId = trimmed;
-    } else {
-      delete next.imageActiveAccountId;
-    }
+    if (trimmed) next.imageActiveAccountId = trimmed;
+    else delete next.imageActiveAccountId;
+  }
+  if (next.maxStickyHops !== undefined) {
+    const parsed = parseBoundedInt(next.maxStickyHops, MAX_STICKY_HOPS_MIN, MAX_STICKY_HOPS_MAX);
+    if (parsed !== undefined) next.maxStickyHops = parsed;
+    else delete next.maxStickyHops;
+  }
+  if (next.imageAccountRouting !== undefined) {
+    const parsed = parseImageAccountRoutingMode(next.imageAccountRouting);
+    if (parsed) next.imageAccountRouting = parsed;
+    else delete next.imageAccountRouting;
+  }
+  if (next.imageSwitchOnQuota !== undefined && typeof next.imageSwitchOnQuota !== "boolean") {
+    delete next.imageSwitchOnQuota;
+  }
+  if (next.imageRetriesPerAccount !== undefined) {
+    const parsed = parseBoundedInt(next.imageRetriesPerAccount, 0, 5);
+    if (parsed !== undefined) next.imageRetriesPerAccount = parsed;
+    else delete next.imageRetriesPerAccount;
+  }
+  if (next.imageRetryDelayMs !== undefined) {
+    const parsed = parseBoundedInt(next.imageRetryDelayMs, 0, 30_000);
+    if (parsed !== undefined) next.imageRetryDelayMs = parsed;
+    else delete next.imageRetryDelayMs;
+  }
+  if (next.imageMaxAccountSwitches !== undefined) {
+    const parsed = parseBoundedInt(next.imageMaxAccountSwitches, 0, 50);
+    if (parsed !== undefined) next.imageMaxAccountSwitches = parsed;
+    else delete next.imageMaxAccountSwitches;
+  }
+  if (next.imageAllowFallback !== undefined && typeof next.imageAllowFallback !== "boolean") {
+    delete next.imageAllowFallback;
   }
   return next;
 }
@@ -290,15 +367,139 @@ export function setAccountRoutingOverride(accountId: string, mode?: AccountRouti
   });
 }
 
+export function activeMaxStickyHopsEnvVar(): { name: string; value: string } | undefined {
+  const primary = process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
+  if (primary !== undefined && primary.trim() !== "") {
+    return { name: "ANTIGRAVITY_MAX_STICKY_HOPS", value: primary.trim() };
+  }
+  const legacy = process.env.NOAGY_MAX_STICKY_HOPS;
+  if (legacy !== undefined && legacy.trim() !== "") {
+    return { name: "NOAGY_MAX_STICKY_HOPS", value: legacy.trim() };
+  }
+  return undefined;
+}
+
 /**
- * Sticky-failover per-request rollover hop limit from `ANTIGRAVITY_MAX_STICKY_HOPS`
- * (default 2, bounded 1..5).
+ * Sticky-failover per-request rollover hop limit:
+ * `ANTIGRAVITY_MAX_STICKY_HOPS` env -> `pi-antigravity.json` `maxStickyHops` -> `2` (bounded 0..20).
  */
 export function resolveMaxStickyHops(): number {
-  const raw = process.env.ANTIGRAVITY_MAX_STICKY_HOPS ?? process.env.NOAGY_MAX_STICKY_HOPS;
-  const trimmed = raw?.trim();
-  if (!trimmed || !/^\d+$/.test(trimmed)) return 2;
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed)) return 2;
-  return Math.max(1, Math.min(5, parsed));
+  const envEntry = activeMaxStickyHopsEnvVar();
+  if (envEntry) {
+    const parsedEnv = /^\d+$/.test(envEntry.value)
+      ? parseBoundedInt(envEntry.value, MAX_STICKY_HOPS_MIN, MAX_STICKY_HOPS_MAX)
+      : undefined;
+    return parsedEnv ?? DEFAULT_MAX_STICKY_HOPS;
+  }
+  try {
+    const saved = parseBoundedInt(
+      loadAntigravitySettings().maxStickyHops,
+      MAX_STICKY_HOPS_MIN,
+      MAX_STICKY_HOPS_MAX,
+    );
+    if (saved !== undefined) return saved;
+  } catch {
+    // Unreadable settings fall back cleanly here; store callers surface corruption.
+  }
+  return DEFAULT_MAX_STICKY_HOPS;
+}
+
+export function setMaxStickyHops(hops: number | undefined): number {
+  if (hops === undefined) {
+    updateAntigravitySettings({ maxStickyHops: undefined });
+    return DEFAULT_MAX_STICKY_HOPS;
+  }
+  const clamped = parseBoundedInt(hops, MAX_STICKY_HOPS_MIN, MAX_STICKY_HOPS_MAX);
+  if (clamped === undefined) {
+    throw new Error(`Invalid maxStickyHops value: ${String(hops)}`);
+  }
+  updateAntigravitySettings({ maxStickyHops: clamped });
+  return clamped;
+}
+
+export function resolveImageSettings(): ImageRuntimeSettings {
+  let settings: Settings;
+  try {
+    settings = loadAntigravitySettings();
+  } catch {
+    return { ...DEFAULT_IMAGE_SETTINGS };
+  }
+  return {
+    imageAccountRouting:
+      parseImageAccountRoutingMode(settings.imageAccountRouting) ??
+      DEFAULT_IMAGE_SETTINGS.imageAccountRouting,
+    imageSwitchOnQuota:
+      typeof settings.imageSwitchOnQuota === "boolean"
+        ? settings.imageSwitchOnQuota
+        : DEFAULT_IMAGE_SETTINGS.imageSwitchOnQuota,
+    imageRetriesPerAccount:
+      parseBoundedInt(settings.imageRetriesPerAccount, 0, 5) ??
+      DEFAULT_IMAGE_SETTINGS.imageRetriesPerAccount,
+    imageRetryDelayMs:
+      parseBoundedInt(settings.imageRetryDelayMs, 0, 30_000) ??
+      DEFAULT_IMAGE_SETTINGS.imageRetryDelayMs,
+    imageMaxAccountSwitches:
+      parseBoundedInt(settings.imageMaxAccountSwitches, 0, 50) ??
+      DEFAULT_IMAGE_SETTINGS.imageMaxAccountSwitches,
+    imageAllowFallback:
+      typeof settings.imageAllowFallback === "boolean"
+        ? settings.imageAllowFallback
+        : DEFAULT_IMAGE_SETTINGS.imageAllowFallback,
+  };
+}
+
+export function updateImageSettings(
+  patch: Partial<ImageRuntimeSettings>,
+): ImageRuntimeSettings {
+  const update: Settings = {};
+  if (patch.imageAccountRouting !== undefined) {
+    const parsed = parseImageAccountRoutingMode(patch.imageAccountRouting);
+    if (!parsed) {
+      throw new Error(`Unsupported image account routing mode: ${String(patch.imageAccountRouting)}`);
+    }
+    update.imageAccountRouting = parsed;
+  }
+  if (patch.imageSwitchOnQuota !== undefined) {
+    update.imageSwitchOnQuota = Boolean(patch.imageSwitchOnQuota);
+  }
+  if (patch.imageRetriesPerAccount !== undefined) {
+    const parsed = parseBoundedInt(patch.imageRetriesPerAccount, 0, 5);
+    if (parsed === undefined) {
+      throw new Error(`Invalid imageRetriesPerAccount: ${String(patch.imageRetriesPerAccount)}`);
+    }
+    update.imageRetriesPerAccount = parsed;
+  }
+  if (patch.imageRetryDelayMs !== undefined) {
+    const parsed = parseBoundedInt(patch.imageRetryDelayMs, 0, 30_000);
+    if (parsed === undefined) {
+      throw new Error(`Invalid imageRetryDelayMs: ${String(patch.imageRetryDelayMs)}`);
+    }
+    update.imageRetryDelayMs = parsed;
+  }
+  if (patch.imageMaxAccountSwitches !== undefined) {
+    const parsed = parseBoundedInt(patch.imageMaxAccountSwitches, 0, 50);
+    if (parsed === undefined) {
+      throw new Error(`Invalid imageMaxAccountSwitches: ${String(patch.imageMaxAccountSwitches)}`);
+    }
+    update.imageMaxAccountSwitches = parsed;
+  }
+  if (patch.imageAllowFallback !== undefined) {
+    update.imageAllowFallback = Boolean(patch.imageAllowFallback);
+  }
+  updateAntigravitySettings(update);
+  return resolveImageSettings();
+}
+
+export function resetRuntimeSettings(): void {
+  updateAntigravitySettings({
+    accountRouting: undefined,
+    accountRoutingOverrides: undefined,
+    maxStickyHops: undefined,
+    imageAccountRouting: undefined,
+    imageSwitchOnQuota: undefined,
+    imageRetriesPerAccount: undefined,
+    imageRetryDelayMs: undefined,
+    imageMaxAccountSwitches: undefined,
+    imageAllowFallback: undefined,
+  });
 }

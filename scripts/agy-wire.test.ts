@@ -55,11 +55,15 @@ import {
   AccountCredentialSource,
   listAccountRoutingOverrides,
   PersistentCredentialSource,
+  resetRuntimeSettings,
   resolveAccountRouting,
   resolveAccountRoutingMode,
+  resolveImageSettings,
   resolveMaxStickyHops,
   setAccountRoutingOverride,
   setGlobalAccountRouting,
+  setMaxStickyHops,
+  updateImageSettings,
 } from "../src/runtime/index.js";
 import { loadAntigravitySettings } from "../src/settings.js";
 import { _setImageRetryDelayMs } from "../src/tools/index.js";
@@ -1198,11 +1202,56 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "4";
     expect(resolveMaxStickyHops()).toBe(4);
     process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "99";
-    expect(resolveMaxStickyHops()).toBe(5);
+    expect(resolveMaxStickyHops()).toBe(20);
     process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "0";
-    expect(resolveMaxStickyHops()).toBe(1);
+    expect(resolveMaxStickyHops()).toBe(0);
     process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "bad";
     expect(resolveMaxStickyHops()).toBe(2);
+    delete process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
+    expect(setMaxStickyHops(7)).toBe(7);
+    expect(resolveMaxStickyHops()).toBe(7);
+    expect(setMaxStickyHops(-3)).toBe(0);
+    expect(resolveMaxStickyHops()).toBe(0);
+    expect(setMaxStickyHops(99)).toBe(20);
+    expect(resolveMaxStickyHops()).toBe(20);
+    process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "3";
+    expect(resolveMaxStickyHops()).toBe(3);
+    delete process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
+
+    expect(resolveImageSettings()).toEqual({
+      imageAccountRouting: "sticky-separate",
+      imageSwitchOnQuota: true,
+      imageRetriesPerAccount: 1,
+      imageRetryDelayMs: 1000,
+      imageMaxAccountSwitches: 5,
+      imageAllowFallback: false,
+    });
+    const clampedImage = updateImageSettings({
+      imageAccountRouting: "shared",
+      imageSwitchOnQuota: false,
+      imageRetriesPerAccount: 99,
+      imageRetryDelayMs: 99_999,
+      imageMaxAccountSwitches: 120,
+      imageAllowFallback: true,
+    });
+    expect(clampedImage).toEqual({
+      imageAccountRouting: "shared",
+      imageSwitchOnQuota: false,
+      imageRetriesPerAccount: 5,
+      imageRetryDelayMs: 30_000,
+      imageMaxAccountSwitches: 50,
+      imageAllowFallback: true,
+    });
+    resetRuntimeSettings();
+    expect(resolveMaxStickyHops()).toBe(2);
+    expect(resolveImageSettings()).toEqual({
+      imageAccountRouting: "sticky-separate",
+      imageSwitchOnQuota: true,
+      imageRetriesPerAccount: 1,
+      imageRetryDelayMs: 1000,
+      imageMaxAccountSwitches: 5,
+      imageAllowFallback: false,
+    });
   });
 
   it("sticky-failover pins parallel subagents to the active account with no reservation splitting or idle refreshes", async () => {
@@ -2299,6 +2348,64 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     const sameSnap = buildDoctorSnapshot();
     expect(sameSnap.imageAccountLabel).toBe("a***e@example.com (same as active)");
   }, 15_000);
+
+  it("stickyTarget=image rolls over on bare 429 Resource has been exhausted when rolloverOnTransient429 is enabled, while chat stickyTarget=global does not", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+        { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+      ],
+      "alice@example.com",
+    );
+    let now = Date.UTC(2026, 9, 24, 15);
+    const store = new HealthStore(join(dir, "antigravity-account-health.json"), {
+      now: () => now,
+    });
+    const bareQuotaBody = JSON.stringify({
+      error: {
+        code: 429,
+        message: "Resource has been exhausted (e.g. check quota).",
+        status: "RESOURCE_EXHAUSTED",
+      },
+    });
+
+    // Chat (stickyTarget: "global") still treats bare 429 as transient and does not roll over.
+    const chatSrc = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    expect((await chatSrc.current()).token).toBe("tok-a");
+    expect(
+      await chatSrc.failed({
+        runtimeModel: "gemini-4-hydrogen-low",
+        projectId: "proj-a",
+        status: 429,
+        body: bareQuotaBody,
+      }),
+    ).toBe(false);
+    expect(loadAccountStore().activeAccountId).toBe("alice@example.com");
+
+    // Image (stickyTarget: "image", rolloverOnTransient429: true) promotes bare 429 to image-only hard_quota and rolls over imageActiveAccountId.
+    const imgSrc = new PersistentCredentialSource("gemini-nano-banana-3", store, () => now, {
+      stickyTarget: "image",
+      rolloverOnQuota: true,
+      rolloverOnTransient429: true,
+      maxHops: 5,
+    });
+    expect((await imgSrc.current()).token).toBe("tok-a");
+    expect(
+      await imgSrc.failed({
+        runtimeModel: "gemini-nano-banana-3",
+        projectId: "proj-a",
+        status: 429,
+        body: bareQuotaBody,
+      }),
+    ).toBe(true);
+    const rotated = await imgSrc.rotate(new Set(["tok-a"]));
+    expect(rotated?.token).toBe("tok-b");
+    expect(loadAccountStore().activeAccountId).toBe("alice@example.com");
+    expect(loadAccountStore().imageActiveAccountId).toBe("bob@example.com");
+    // Coding model on alice remains healthy.
+    const chatAfter = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    expect((await chatAfter.current()).token).toBe("tok-a");
+  });
 
   it("treats 403 license error as transient (5m authorization_denied, never account_ineligible or quarantined), retries same account first, rolls over on exhaustion in sticky-failover (not active-only), and keeps retrieveUserQuotaSummary 403 out of Doctor Last error", async () => {
     const now = Date.UTC(2026, 9, 24, 12);

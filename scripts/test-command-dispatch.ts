@@ -27,9 +27,16 @@ import {
 	formatDoctorTab,
 	formatDoctorReport,
 	formatModelsTab,
+	formatSettingsTab,
 	formatToolsTab,
 } from "../src/ui/dashboard.js";
-
+import { loadAccountStore, rememberAccount } from "../src/auth/accounts.js";
+import {
+	resetRuntimeSettings,
+	resolveAccountRouting,
+	resolveImageSettings,
+	resolveMaxStickyHops,
+} from "../src/settings.js";
 console.log("Running antigravity command dispatch & multi-tab TUI tests...");
 
 process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-antigravity-cmd-"));
@@ -57,6 +64,10 @@ expect(parseAntigravitySubcommand("health gemini-3.8-flash")).toEqual({
 	action: "health",
 	model: "gemini-3.8-flash",
 });
+
+// settings
+expect(parseAntigravitySubcommand("settings")).toEqual({ action: "settings" });
+expect(parseAntigravitySubcommand("  Settings ")).toEqual({ action: "settings" });
 
 // Pruned flags from the pre-convergence command surface.
 for (const args of ["current", "2", "remove a@example.com", "refresh", "image", "search"]) {
@@ -89,6 +100,30 @@ try {
 }
 expect(commandOutput).toContain("model=gemini-3.8-flash");
 expect(commandOutput).toContain("linked=0");
+
+// Headless /antigravity settings emits Chat Routing + Image Generation settings with zero network calls.
+let settingsCmdOutput = "";
+const origFetchCmd = globalThis.fetch;
+let cmdFetched = false;
+globalThis.fetch = async () => {
+	cmdFetched = true;
+	return new Response("unexpected", { status: 500 });
+};
+try {
+	console.log = (...args: unknown[]) => {
+		settingsCmdOutput += args.join(" ");
+	};
+	await registered.get("antigravity")!.handler("settings", {
+		hasUI: false,
+	} as ExtensionCommandContext);
+} finally {
+	console.log = originalLog;
+	globalThis.fetch = origFetchCmd;
+}
+expect(cmdFetched).toBe(false);
+expect(settingsCmdOutput).toContain("Chat Routing");
+expect(settingsCmdOutput).toContain("Image Generation");
+expect(settingsCmdOutput).toContain("Image switch on 429 / quota");
 
 setLastError("Failure for test@example.com");
 setHealthSelection({
@@ -225,8 +260,8 @@ expect(accountsRender).toContain("[1 Accounts]");
 expect(accountsRender).toContain("2 Models");
 expect(accountsRender).toContain("3 Tools");
 expect(accountsRender).toContain("4 Doctor");
+expect(accountsRender).toContain("5 Settings");
 expect(accountsRender).toContain("look");
-
 // Press Tab -> switches to models tab
 component.handleInput("\t");
 expect(component.getTab()).toBe("models");
@@ -358,4 +393,150 @@ try {
 } finally {
 	Object.defineProperty(process.stdout, "rows", { value: origStdoutRows, configurable: true });
 }
+
+// 5 Settings tab: interactive editing, persistence, Shift+R reset, viewport bounds, 1 Accounts 'i' shortcut, and 4 Doctor summary
+resetRuntimeSettings();
+await rememberAccount({
+	type: "oauth",
+	email: "alpha@example.com",
+	access: "tok-alpha",
+	refresh: "ref-alpha",
+	expires: Date.now() + 3_600_000,
+	projectId: "proj-alpha",
+});
+await rememberAccount({
+	type: "oauth",
+	email: "beta@example.com",
+	access: "tok-beta",
+	refresh: "ref-beta",
+	expires: Date.now() + 3_600_000,
+	projectId: "proj-beta",
+});
+// Set alpha active so beta is secondary
+await rememberAccount({
+	type: "oauth",
+	email: "alpha@example.com",
+	access: "tok-alpha",
+	refresh: "ref-alpha",
+	expires: Date.now() + 3_600_000,
+	projectId: "proj-alpha",
+});
+const settingsTabRows = [
+	{
+		index: 1,
+		accountId: "alpha@example.com",
+		shortLabel: "a***a@example.com",
+		active: true,
+		loading: false,
+	},
+	{
+		index: 2,
+		accountId: "beta@example.com",
+		shortLabel: "b***a@example.com",
+		active: false,
+		loading: false,
+	},
+];
+const settingsComp = new AntigravityDashboardComponent(
+	settingsTabRows,
+	1,
+	plainTheme,
+	mockKb,
+	() => {},
+	{ terminalRows: 24 },
+);
+
+// 'i' on 1 Accounts pins imageActiveAccountId without changing activeAccountId
+settingsComp.handleInput("i");
+expect(loadAccountStore(true).activeAccountId).toBe("alpha@example.com");
+expect(loadAccountStore(true).imageActiveAccountId).toBe("beta@example.com");
+
+// Jump to 5 Settings via '5', verify Tab cycles 4 Doctor -> 5 Settings -> 1 Accounts
+settingsComp.handleInput("4");
+expect(settingsComp.getTab()).toBe("doctor");
+const doctorWithSettings = settingsComp.render(120).join("\n");
+expect(doctorWithSettings).toContain("Image settings");
+expect(doctorWithSettings).toContain("sticky-separate");
+settingsComp.handleInput("\t");
+expect(settingsComp.getTab()).toBe("settings");
+const settingsLines24 = settingsComp.render(120);
+expect(settingsLines24.length).toBeLessThanOrEqual(24);
+const settingsText24 = settingsLines24.join("\n");
+expect(settingsText24).toContain("[5 Settings]");
+expect(settingsText24).toContain("Chat Routing");
+expect(settingsText24).toContain("Image Generation");
+expect(settingsText24).toContain("b***a@example.com (pinned)");
+
+// Row 0 (chatRoutingMode): Space cycles sticky-failover -> active-only
+settingsComp.handleInput(" ");
+expect(resolveAccountRouting().globalMode).toBe("active-only");
+
+// Row 1 (maxStickyHops): '+' increments 2 -> 3
+settingsComp.handleInput("j");
+settingsComp.handleInput("+");
+expect(resolveMaxStickyHops()).toBe(3);
+
+// Row 2 (imageAccountRouting): Space cycles sticky-separate -> shared
+settingsComp.handleInput("j");
+settingsComp.handleInput(" ");
+expect(resolveImageSettings().imageAccountRouting).toBe("shared");
+
+// Row 3 (imageSwitchOnQuota): Space toggles true -> false
+settingsComp.handleInput("j");
+settingsComp.handleInput(" ");
+expect(resolveImageSettings().imageSwitchOnQuota).toBe(false);
+
+// Row 4 (imageRetriesPerAccount): '+' increments 1 -> 2
+settingsComp.handleInput("j");
+settingsComp.handleInput("+");
+expect(resolveImageSettings().imageRetriesPerAccount).toBe(2);
+
+// Row 5 (imageRetryDelayMs): '+' increments 1000 -> 1500
+settingsComp.handleInput("j");
+settingsComp.handleInput("+");
+expect(resolveImageSettings().imageRetryDelayMs).toBe(1500);
+
+// Row 6 (imageMaxAccountSwitches): '+' increments 5 -> 6
+settingsComp.handleInput("j");
+settingsComp.handleInput("+");
+expect(resolveImageSettings().imageMaxAccountSwitches).toBe(6);
+
+// Row 7 (imageAllowFallback): Space toggles false -> true
+settingsComp.handleInput("j");
+settingsComp.handleInput(" ");
+expect(resolveImageSettings().imageAllowFallback).toBe(true);
+
+// Row 8 (imageActiveAccount): Enter resets imageActiveAccountId back to active
+settingsComp.handleInput("j");
+settingsComp.handleInput("\r");
+expect(loadAccountStore(true).imageActiveAccountId).toBeUndefined();
+
+// Shift+R resets all chat & image settings to defaults
+settingsComp.handleInput("R");
+expect(resolveAccountRouting().globalMode).toBe("sticky-failover");
+expect(resolveMaxStickyHops()).toBe(2);
+expect(resolveImageSettings()).toEqual({
+	imageAccountRouting: "sticky-separate",
+	imageSwitchOnQuota: true,
+	imageRetriesPerAccount: 1,
+	imageRetryDelayMs: 1000,
+	imageMaxAccountSwitches: 5,
+	imageAllowFallback: false,
+});
+
+// Tight terminal height (15 rows) stays bounded without overflowing
+const tightSettingsComp = new AntigravityDashboardComponent(
+	settingsTabRows,
+	0,
+	plainTheme,
+	mockKb,
+	() => {},
+	{ initialTab: "settings", terminalRows: 15 },
+);
+expect(tightSettingsComp.render(100).length).toBeLessThanOrEqual(15);
+expect(formatSettingsTab({ selectedIndex: 0, maxRows: 4 })).toContain("more setting");
+
+// Tab from 5 Settings wraps back to 1 Accounts
+settingsComp.handleInput("\t");
+expect(settingsComp.getTab()).toBe("accounts");
 console.log("antigravity command dispatch & multi-tab TUI tests passed");

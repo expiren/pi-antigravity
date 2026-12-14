@@ -18,6 +18,7 @@ import type { HealthFailure, HealthRecord, HealthScope } from "../health/types.j
 import { isAntigravityImageModelId } from "../models/image-catalog.js";
 import {
   resolveAccountRoutingMode,
+  resolveImageSettings,
   resolveMaxStickyHops,
   type AccountRoutingMode,
 } from "../settings.js";
@@ -36,20 +37,38 @@ function maxRefreshFallbacks(): number {
 }
 
 /** Only hard quota exhaustion or permanent account/auth failures qualify for sticky rollover. */
-function isStickyRolloverFailure(failure: HealthFailure): boolean {
-  if (failure.global) return false;
+function isBareQuotaExhaustedError(failure: HealthFailure, rawBody?: string): boolean {
+  if (failure.global || failure.status === "auth_error") return false;
   return (
-    failure.status === "hard_quota" ||
-    (failure.status === "auth_error" &&
-      (failure.reason === "account_ineligible" ||
-        failure.reason === "authentication_required" ||
-        failure.reason === "authorization_denied"))
+    failure.status === "transient_429" ||
+    /resource has been exhausted|RESOURCE_EXHAUSTED/i.test(rawBody ?? "")
   );
 }
 
-function isStickyRolloverRecord(record: Pick<HealthRecord, "status" | "reason">): boolean {
+/** Only hard quota exhaustion or permanent account/auth failures qualify for sticky rollover. */
+function isStickyRolloverFailure(
+  failure: HealthFailure,
+  options: { rolloverOnQuota: boolean; rolloverOnTransient429: boolean; rawBody?: string },
+): boolean {
+  if (failure.global) return false;
+  if (failure.status === "hard_quota") return options.rolloverOnQuota;
+  if (options.rolloverOnTransient429 && isBareQuotaExhaustedError(failure, options.rawBody)) {
+    return true;
+  }
   return (
-    record.status === "hard_quota" ||
+    failure.status === "auth_error" &&
+    (failure.reason === "account_ineligible" ||
+      failure.reason === "authentication_required" ||
+      failure.reason === "authorization_denied")
+  );
+}
+
+function isStickyRolloverRecord(
+  record: Pick<HealthRecord, "status" | "reason">,
+  rolloverOnQuota: boolean,
+): boolean {
+  return (
+    (rolloverOnQuota && record.status === "hard_quota") ||
     (record.status === "auth_error" &&
       (record.reason === "account_ineligible" ||
         record.reason === "authentication_required" ||
@@ -61,6 +80,9 @@ export type PersistentCredentialSourceOptions = {
   store?: HealthStore;
   now?: () => number;
   stickyTarget?: StickyTarget;
+  maxHops?: number;
+  rolloverOnQuota?: boolean;
+  rolloverOnTransient429?: boolean;
 };
 
 /** Per-request state, never shared by concurrent streams using the default source. */
@@ -70,6 +92,9 @@ export class PersistentCredentialSource implements CredentialSource {
   private readonly store: HealthStore;
   private readonly now: () => number;
   private readonly stickyTarget: StickyTarget;
+  private readonly maxHops?: number;
+  private readonly rolloverOnQuota: boolean;
+  private readonly rolloverOnTransient429: boolean;
   private scope?: HealthScope;
   private accountId?: string;
   private creds?: AntigravityApiKey;
@@ -83,17 +108,36 @@ export class PersistentCredentialSource implements CredentialSource {
       healthStorePath(),
     ),
     now: () => number = () => Date.now(),
-    options?: { stickyTarget?: StickyTarget },
+    options?: {
+      stickyTarget?: StickyTarget;
+      maxHops?: number;
+      rolloverOnQuota?: boolean;
+      rolloverOnTransient429?: boolean;
+    },
   ) {
     if (storeOrOptions instanceof HealthStore) {
       this.store = storeOrOptions;
       this.now = now;
       this.stickyTarget = options?.stickyTarget ?? "global";
+      this.maxHops = options?.maxHops;
+      this.rolloverOnQuota = options?.rolloverOnQuota ?? true;
+      this.rolloverOnTransient429 = options?.rolloverOnTransient429 ?? false;
     } else {
       this.store = storeOrOptions.store ?? new HealthStore(healthStorePath());
       this.now = storeOrOptions.now ?? now;
       this.stickyTarget = storeOrOptions.stickyTarget ?? options?.stickyTarget ?? "global";
+      this.maxHops = storeOrOptions.maxHops ?? options?.maxHops;
+      this.rolloverOnQuota = storeOrOptions.rolloverOnQuota ?? options?.rolloverOnQuota ?? true;
+      this.rolloverOnTransient429 =
+        storeOrOptions.rolloverOnTransient429 ?? options?.rolloverOnTransient429 ?? false;
     }
+  }
+
+  private effectiveMaxHops(): number {
+    if (this.maxHops !== undefined && Number.isFinite(this.maxHops)) {
+      return Math.max(0, Math.min(50, Math.trunc(this.maxHops)));
+    }
+    return resolveMaxStickyHops();
   }
 
   private resolveRoutingContext(
@@ -102,15 +146,20 @@ export class PersistentCredentialSource implements CredentialSource {
   ): { mode: AccountRoutingMode; pinnedAccountId: string | undefined } {
     const activeMode = resolveAccountRoutingMode(accounts.activeAccountId);
     if (this.stickyTarget === "image") {
-      if (activeMode === "active-only") {
+      const imageRouting = resolveImageSettings().imageAccountRouting;
+      if (activeMode === "active-only" || imageRouting === "active-only") {
         return { mode: "active-only", pinnedAccountId: accounts.activeAccountId };
       }
-      if (activeMode === "pool") {
-        return { mode: "pool", pinnedAccountId: accounts.activeAccountId };
+      if (imageRouting === "shared") {
+        return {
+          mode: resolveAccountRoutingMode(candidateAccountId ?? accounts.activeAccountId),
+          pinnedAccountId: accounts.activeAccountId,
+        };
       }
       const pinnedAccountId = accounts.imageActiveAccountId ?? accounts.activeAccountId;
+      const candidateMode = resolveAccountRoutingMode(candidateAccountId ?? pinnedAccountId);
       return {
-        mode: resolveAccountRoutingMode(candidateAccountId ?? pinnedAccountId),
+        mode: candidateMode === "active-only" ? "active-only" : "sticky-failover",
         pinnedAccountId,
       };
     }
@@ -119,7 +168,6 @@ export class PersistentCredentialSource implements CredentialSource {
       pinnedAccountId: accounts.activeAccountId,
     };
   }
-
   private resolveRuntimeMode(candidateAccountId?: string): AccountRoutingMode {
     if (this.stickyTarget === "image") {
       try {
@@ -164,7 +212,7 @@ export class PersistentCredentialSource implements CredentialSource {
     excludedAccountIds: ReadonlySet<string>,
     excludedTokens: ReadonlySet<string>,
   ): Promise<AntigravityApiKey | undefined> {
-    const remaining = resolveMaxStickyHops() - this.stickyHops;
+    const remaining = this.effectiveMaxHops() - this.stickyHops;
     if (remaining <= 0) return undefined;
     this.triedIds.add(fromAccountId);
     const result = await rolloverActiveAccountDetails(fromAccountId, {
@@ -266,7 +314,7 @@ export class PersistentCredentialSource implements CredentialSource {
           const blocker = pinnedAccount
             ? blockingRecord(this.store.snapshot(), scopeFor(pinnedAccount, this.model), this.now())
             : undefined;
-          if (blocker && isStickyRolloverRecord(blocker)) {
+          if (blocker && isStickyRolloverRecord(blocker, this.rolloverOnQuota)) {
             this.triedIds.add(pinnedAccountId);
             const rolled = await this.performStickyRollover(
               pinnedAccountId,
@@ -382,17 +430,24 @@ export class PersistentCredentialSource implements CredentialSource {
       this.stickyTarget === "image" || isAntigravityImageModelId(observation.runtimeModel)
         ? false
         : failure.projectWide;
+    const promoteBareQuota =
+      this.rolloverOnTransient429 && isBareQuotaExhaustedError(failure, observation.body);
+    const recordedStatus = promoteBareQuota ? "hard_quota" : failure.status;
+    const recordedReason = promoteBareQuota ? "quota_exhausted" : failure.reason;
+    const recordedCooldownUntil = promoteBareQuota
+      ? Math.max(failure.cooldownUntil, this.now() + 60_000)
+      : failure.cooldownUntil;
     const scope = healthScope(this.accountId, observation.projectId, observation.runtimeModel);
     this.store.update((state) => {
       const key = recordKey(scope);
       const previous = state.records[key];
-      const keepPrevious = previous && previous.cooldownUntil > failure.cooldownUntil;
+      const keepPrevious = previous && previous.cooldownUntil > recordedCooldownUntil;
       state.records[key] = {
         ...previous,
         ...scope,
-        status: keepPrevious ? previous.status : failure.status,
-        reason: keepPrevious ? previous.reason : failure.reason,
-        cooldownUntil: keepPrevious ? previous.cooldownUntil : failure.cooldownUntil,
+        status: keepPrevious ? previous.status : recordedStatus,
+        reason: keepPrevious ? previous.reason : recordedReason,
+        cooldownUntil: keepPrevious ? previous.cooldownUntil : recordedCooldownUntil,
         retryAfterUntil: keepPrevious ? previous.retryAfterUntil : failure.retryAfterUntil,
         responseStatus: failure.responseStatus,
         projectWide: keepPrevious ? previous.projectWide : projectWide,
@@ -404,10 +459,19 @@ export class PersistentCredentialSource implements CredentialSource {
       this.rolloverEligible = false;
       return false;
     }
+    const isQuotaFailure =
+      failure.status === "hard_quota" ||
+      isBareQuotaExhaustedError(failure, observation.body);
     const eligible =
       mode === "sticky-failover"
-        ? isStickyRolloverFailure(failure) && this.stickyHops < resolveMaxStickyHops()
-        : failure.reason === "account_ineligible" || failure.status !== "auth_error";
+        ? isStickyRolloverFailure(failure, {
+            rolloverOnQuota: this.rolloverOnQuota,
+            rolloverOnTransient429: this.rolloverOnTransient429,
+            rawBody: observation.body,
+          }) && this.stickyHops < this.effectiveMaxHops()
+        : isQuotaFailure
+          ? this.rolloverOnQuota
+          : failure.reason === "account_ineligible" || failure.status !== "auth_error";
     if (
       failure.reason === "account_ineligible" &&
       this.stickyTarget !== "image" &&
