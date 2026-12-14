@@ -67,6 +67,14 @@ export function maskEmail(email: string | undefined): string | undefined {
   return `${maskedName}@${domain}`;
 }
 
+export function maskAccountLabel(accountId: string, email?: string): string {
+  return (
+    maskEmail(email) ||
+    (accountId.includes("@") ? maskEmail(accountId) : undefined) ||
+    "[redacted-account]"
+  );
+}
+
 export function safeError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   return redactSecrets(raw);

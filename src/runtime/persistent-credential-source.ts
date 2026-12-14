@@ -4,19 +4,25 @@ import {
   loadAccountStore,
   rolloverActiveAccountDetails,
   syncCurrentAuth,
+  type AccountsFile,
+  type StickyTarget,
 } from "../auth/accounts.js";
 import { quarantineAccount, sanitizeQuarantineError } from "../auth/quarantine.js";
 import { OAuthRefreshError } from "../auth/oauth.js";
 import { setHealthSelection, type HealthSelection } from "../diagnostics/diagnostics.js";
 import { classifyHealthFailure } from "../health/classification.js";
 import { healthScope, recordKey } from "../health/scope.js";
-import { HealthPoolError, scopeFor, selectAccount } from "../health/selection.js";
+import { blockingRecord, HealthPoolError, scopeFor, selectAccount } from "../health/selection.js";
 import { HealthStore, healthStorePath } from "../health/store.js";
-import type { HealthFailure, HealthScope } from "../health/types.js";
-import { resolveAccountRoutingMode, resolveMaxStickyHops } from "../settings.js";
+import type { HealthFailure, HealthRecord, HealthScope } from "../health/types.js";
+import { isAntigravityImageModelId } from "../models/image-catalog.js";
+import {
+  resolveAccountRoutingMode,
+  resolveMaxStickyHops,
+  type AccountRoutingMode,
+} from "../settings.js";
 import type { AntigravityApiKey, CredentialFailure, CredentialSource } from "../types/types.js";
 import { antigravityEnv } from "../utils/util.js";
-
 /** Transient refresh failure cooldown — 60 seconds (same as transient 429). */
 const REFRESH_TRANSIENT_COOLDOWN_MS = 60_000;
 /** Permanent refresh failure cooldown — 5 minutes (same as auth_error 401/403). */
@@ -39,10 +45,27 @@ function isStickyRolloverFailure(failure: HealthFailure): boolean {
   );
 }
 
+function isStickyRolloverRecord(record: Pick<HealthRecord, "status" | "reason">): boolean {
+  return (
+    record.status === "hard_quota" ||
+    (record.status === "auth_error" &&
+      (record.reason === "account_ineligible" || record.reason === "authentication_required"))
+  );
+}
+
+export type PersistentCredentialSourceOptions = {
+  store?: HealthStore;
+  now?: () => number;
+  stickyTarget?: StickyTarget;
+};
+
 /** Per-request state, never shared by concurrent streams using the default source. */
 export class PersistentCredentialSource implements CredentialSource {
   private readonly reservationId = randomUUID();
   private readonly triedIds = new Set<string>();
+  private readonly store: HealthStore;
+  private readonly now: () => number;
+  private readonly stickyTarget: StickyTarget;
   private scope?: HealthScope;
   private accountId?: string;
   private creds?: AntigravityApiKey;
@@ -52,10 +75,57 @@ export class PersistentCredentialSource implements CredentialSource {
 
   constructor(
     private model: string,
-    private readonly store = new HealthStore(healthStorePath()),
-    private readonly now: () => number = () => Date.now(),
-  ) {}
+    storeOrOptions: HealthStore | PersistentCredentialSourceOptions = new HealthStore(
+      healthStorePath(),
+    ),
+    now: () => number = () => Date.now(),
+    options?: { stickyTarget?: StickyTarget },
+  ) {
+    if (storeOrOptions instanceof HealthStore) {
+      this.store = storeOrOptions;
+      this.now = now;
+      this.stickyTarget = options?.stickyTarget ?? "global";
+    } else {
+      this.store = storeOrOptions.store ?? new HealthStore(healthStorePath());
+      this.now = storeOrOptions.now ?? now;
+      this.stickyTarget = storeOrOptions.stickyTarget ?? options?.stickyTarget ?? "global";
+    }
+  }
 
+  private resolveRoutingContext(
+    accounts: Pick<AccountsFile, "activeAccountId" | "imageActiveAccountId">,
+    candidateAccountId?: string,
+  ): { mode: AccountRoutingMode; pinnedAccountId: string | undefined } {
+    const activeMode = resolveAccountRoutingMode(accounts.activeAccountId);
+    if (this.stickyTarget === "image") {
+      if (activeMode === "active-only") {
+        return { mode: "active-only", pinnedAccountId: accounts.activeAccountId };
+      }
+      if (activeMode === "pool") {
+        return { mode: "pool", pinnedAccountId: accounts.activeAccountId };
+      }
+      const pinnedAccountId = accounts.imageActiveAccountId ?? accounts.activeAccountId;
+      return {
+        mode: resolveAccountRoutingMode(candidateAccountId ?? pinnedAccountId),
+        pinnedAccountId,
+      };
+    }
+    return {
+      mode: resolveAccountRoutingMode(candidateAccountId ?? accounts.activeAccountId),
+      pinnedAccountId: accounts.activeAccountId,
+    };
+  }
+
+  private resolveRuntimeMode(candidateAccountId?: string): AccountRoutingMode {
+    if (this.stickyTarget === "image") {
+      try {
+        return this.resolveRoutingContext(loadAccountStore(true), candidateAccountId).mode;
+      } catch {
+        // Fall back to candidate-only resolution if the store cannot be read.
+      }
+    }
+    return resolveAccountRoutingMode(candidateAccountId);
+  }
   private recordRefreshFailure(scope: HealthScope, refreshErr: OAuthRefreshError): void {
     const cooldownMs = refreshErr.retryable
       ? REFRESH_TRANSIENT_COOLDOWN_MS
@@ -92,7 +162,9 @@ export class PersistentCredentialSource implements CredentialSource {
   ): Promise<AntigravityApiKey | undefined> {
     const remaining = resolveMaxStickyHops() - this.stickyHops;
     if (remaining <= 0) return undefined;
+    this.triedIds.add(fromAccountId);
     const result = await rolloverActiveAccountDetails(fromAccountId, {
+      stickyTarget: this.stickyTarget,
       excludedAccountIds,
       excludedTokens,
       maxHops: remaining,
@@ -147,7 +219,7 @@ export class PersistentCredentialSource implements CredentialSource {
       syncCurrentAuth();
       accounts = loadAccountStore(true);
     }
-    const mode = resolveAccountRoutingMode(accounts.activeAccountId);
+    const { mode, pinnedAccountId } = this.resolveRoutingContext(accounts);
     const isPool = mode === "pool";
     const refreshExcluded = new Set<string>();
     let consecutiveTransient = 0;
@@ -162,7 +234,9 @@ export class PersistentCredentialSource implements CredentialSource {
         selectAccount({
           state,
           accounts: Object.values(accounts.accounts),
-          activeAccountId: accounts.activeAccountId,
+          activeAccountId: isPool
+            ? accounts.activeAccountId
+            : (preferredAccountId ?? pinnedAccountId),
           model: this.model,
           excluded: combinedExcluded,
           excludedTokens,
@@ -177,6 +251,26 @@ export class PersistentCredentialSource implements CredentialSource {
         // If we got here because of refresh failures, rethrow the last refresh error
         // instead of a generic pool-exhaustion error.
         if (lastRefreshError) throw lastRefreshError;
+        if (
+          mode === "sticky-failover" &&
+          pinnedAccountId &&
+          !preferredAccountId &&
+          chosen.skipReasons.cooldown > 0
+        ) {
+          const pinnedAccount = accounts.accounts[pinnedAccountId];
+          const blocker = pinnedAccount
+            ? blockingRecord(this.store.snapshot(), scopeFor(pinnedAccount, this.model), this.now())
+            : undefined;
+          if (blocker && isStickyRolloverRecord(blocker)) {
+            this.triedIds.add(pinnedAccountId);
+            const rolled = await this.performStickyRollover(
+              pinnedAccountId,
+              new Set([...combinedExcluded, pinnedAccountId]),
+              excludedTokens,
+            );
+            if (rolled) return rolled;
+          }
+        }
         setHealthSelection({
           selectedAccount: "none",
           runtimeModel: this.model,
@@ -211,7 +305,7 @@ export class PersistentCredentialSource implements CredentialSource {
         // Record a health cooldown so other concurrent requests also skip this account.
         this.recordRefreshFailure(chosen.scope, refreshErr);
         // Active-only and transient OAuth failures stay pinned without waking idle accounts.
-        const effectiveMode = resolveAccountRoutingMode(chosen.account.accountId);
+        const effectiveMode = this.resolveRoutingContext(accounts, chosen.account.accountId).mode;
         if (
           effectiveMode === "active-only" ||
           (effectiveMode === "sticky-failover" && refreshErr.retryable)
@@ -227,7 +321,6 @@ export class PersistentCredentialSource implements CredentialSource {
           if (rolled) return rolled;
           throw refreshErr;
         }
-        // Pool mode: exclude this account and continue cycling.
         refreshExcluded.add(chosen.scope.accountId);
         if (!refreshErr.retryable) continue;
         consecutiveTransient++;
@@ -244,8 +337,12 @@ export class PersistentCredentialSource implements CredentialSource {
     return this.scope?.accountId;
   }
 
+  selectedAccountId(): string | undefined {
+    return this.accountId;
+  }
+
   async rotate(excluded: ReadonlySet<string>): Promise<AntigravityApiKey | undefined> {
-    const mode = resolveAccountRoutingMode(this.accountId);
+    const mode = this.resolveRuntimeMode(this.accountId);
     if (mode === "pool") return this.select(excluded);
     if (mode === "active-only") return undefined;
     if (!this.rolloverEligible || !this.accountId) return undefined;
@@ -266,7 +363,7 @@ export class PersistentCredentialSource implements CredentialSource {
       this.rolloverEligible = false;
       return false;
     }
-    const mode = resolveAccountRoutingMode(this.accountId);
+    const mode = this.resolveRuntimeMode(this.accountId);
     const failure = classifyHealthFailure({ ...observation, now: this.now() });
     if (this.selection) {
       this.selection.lastFailureClass = failure.status;
@@ -276,6 +373,10 @@ export class PersistentCredentialSource implements CredentialSource {
       this.rolloverEligible = false;
       return false;
     }
+    const projectWide =
+      this.stickyTarget === "image" || isAntigravityImageModelId(observation.runtimeModel)
+        ? false
+        : failure.projectWide;
     const scope = healthScope(this.accountId, observation.projectId, observation.runtimeModel);
     this.store.update((state) => {
       const key = recordKey(scope);
@@ -289,7 +390,7 @@ export class PersistentCredentialSource implements CredentialSource {
         cooldownUntil: keepPrevious ? previous.cooldownUntil : failure.cooldownUntil,
         retryAfterUntil: keepPrevious ? previous.retryAfterUntil : failure.retryAfterUntil,
         responseStatus: failure.responseStatus,
-        projectWide: keepPrevious ? previous.projectWide : failure.projectWide,
+        projectWide: keepPrevious ? previous.projectWide : projectWide,
         observedAt: this.now(),
       };
       delete state.reservations[this.reservationId];

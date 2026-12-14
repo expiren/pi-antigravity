@@ -58,7 +58,8 @@ function writeSettings(path: string, settings: Settings): void {
 function sanitizeRoutingFields(settings: Settings): Settings {
   const hasRouting = settings.accountRouting !== undefined;
   const hasOverrides = settings.accountRoutingOverrides !== undefined;
-  if (!hasRouting && !hasOverrides) return settings;
+  const hasImageActive = settings.imageActiveAccountId !== undefined;
+  if (!hasRouting && !hasOverrides && !hasImageActive) return settings;
 
   const next = { ...settings };
   if (hasRouting) {
@@ -75,6 +76,15 @@ function sanitizeRoutingFields(settings: Settings): Settings {
       next.accountRoutingOverrides = parsedOverrides;
     } else {
       delete next.accountRoutingOverrides;
+    }
+  }
+  if (hasImageActive) {
+    const trimmed =
+      typeof next.imageActiveAccountId === "string" ? next.imageActiveAccountId.trim() : "";
+    if (trimmed) {
+      next.imageActiveAccountId = trimmed;
+    } else {
+      delete next.imageActiveAccountId;
     }
   }
   return next;

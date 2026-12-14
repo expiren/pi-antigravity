@@ -118,7 +118,10 @@ export function selectAccount(request: SelectionRequest):
         return false;
       }
       const blocker = blockingRecord(state, scope, now);
-      if (blocker) {
+      if (
+        blocker &&
+        (!singleAccountOnly || blocker.status === "hard_quota" || blocker.status === "auth_error")
+      ) {
         skipReasons.cooldown++;
         resets.push(blocker.cooldownUntil);
         return false;

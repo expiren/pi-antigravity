@@ -2,8 +2,10 @@ import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { clearAccountSessionCache, loadAccountStore } from "../src/auth/accounts.js";
 import { _setAgyTransport } from "../src/client/agy-transport.js";
 import { streamGenerateContent } from "../src/client/stream-generate.js";
+import { HealthStore } from "../src/health/store.js";
 import {
   assertSafeAspectRatio,
   assertSafeBackgroundMode,
@@ -28,8 +30,10 @@ import {
   saveGeneratedImages,
 } from "../src/image/index.js";
 import { ANTIGRAVITY_IMAGE_API } from "../src/models/image-catalog.js";
-import { registerAntigravityTools } from "../src/tools/index.js";
-
+import { PersistentCredentialSource } from "../src/runtime/persistent-credential-source.js";
+import { setGlobalAccountRouting } from "../src/settings.js";
+import { _setImageRetryDelayMs, registerAntigravityTools } from "../src/tools/index.js";
+import { buildDoctorSnapshot, formatDoctorReport, formatDoctorTab } from "../src/ui/dashboard.js";
 function fail(message: string): never {
   throw new Error(message);
 }
@@ -157,11 +161,14 @@ async function main() {
     "nano banana 3 is the default image model",
   );
   assert(
-    imageModelCandidates()[0] === "gemini-nano-banana-3" &&
-      imageModelCandidates()[1] === "gemini-3.1-flash-image",
-    "default candidate order leads with the advertised model and keeps flash image as fallback",
+    imageModelCandidates().length === 1 && imageModelCandidates()[0] === "gemini-nano-banana-3",
+    "default candidate order stays strictly on the requested model unless allowFallback is true",
   );
-
+  assert(
+    imageModelCandidates(undefined, { allowFallback: true })[0] === "gemini-nano-banana-3" &&
+      imageModelCandidates(undefined, { allowFallback: true })[1] === "gemini-3.1-flash-image",
+    "allowFallback candidate order leads with the advertised model and keeps flash image as fallback",
+  );
   const decoded = inlineImageData("data:image/jpeg;base64,/9j/4AAQ", "image/png");
   assert(decoded.mimeType === "image/jpeg" && decoded.data === "/9j/4AAQ", "strip data-url prefix");
 
@@ -938,7 +945,34 @@ async function main() {
       "generate_image primary request forwards thinkingConfig",
     );
 
-    // 2. Fallback from gemini-nano-banana-3 to gemini-3.1-flash-image omits thinkingConfig and reports fallback
+    // 2. Default allowFallback=false never falls back silently to gemini-3.1-flash-image
+    const noFallbackRequests: Array<Record<string, unknown>> = [];
+    globalThis.fetch = async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      noFallbackRequests.push(parsed);
+      return new Response(JSON.stringify({ error: { message: "model not found" } }), { status: 404 });
+    };
+    try {
+      await imageTool.execute(
+        "call-no-fallback",
+        { prompt: "No fallback scene", imageSize: "8K", path: "no-fallback.png" },
+        undefined,
+        undefined,
+        toolCtx,
+      );
+      fail("expected generate_image without allowFallback to fail instead of falling back");
+    } catch (error) {
+      assert(
+        error instanceof Error && /Antigravity image generation failed/.test(error.message),
+        `default allowFallback=false surfaces primary failure: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      assert(
+        noFallbackRequests.length === 1 && noFallbackRequests[0]?.model === "gemini-nano-banana-3",
+        `expected exactly 1 primary request without fallback, got ${noFallbackRequests.length}`,
+      );
+    }
+
+    // 2b. Explicit allowFallback=true from gemini-nano-banana-3 to gemini-3.1-flash-image omits thinkingConfig and reports fallback
     const fallbackRequests: Array<Record<string, unknown>> = [];
     globalThis.fetch = async (_input, init) => {
       const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -964,7 +998,12 @@ async function main() {
     };
     const fallbackToolRes = await imageTool.execute(
       "call-fallback",
-      { prompt: "Fallback scene", thinkingLevel: "HIGH", path: "fallback.png" },
+      {
+        prompt: "Fallback scene",
+        thinkingLevel: "HIGH",
+        allowFallback: true,
+        path: "fallback.png",
+      },
       undefined,
       undefined,
       toolCtx,
@@ -1122,7 +1161,7 @@ async function main() {
     };
     const bgFallbackRes = await imageTool.execute(
       "call-bg-fallback",
-      { prompt: "transparent fallback", background: "TRANSPARENT" },
+      { prompt: "transparent fallback", background: "TRANSPARENT", allowFallback: true },
       undefined,
       undefined,
       toolCtx,
@@ -1187,7 +1226,13 @@ async function main() {
     };
     const fallback8kRes = await imageTool.execute(
       "call-8k-fallback",
-      { prompt: "ultra wide landscape", aspectRatio: "8:1", imageSize: "8K", background: "opaque" },
+      {
+        prompt: "ultra wide landscape",
+        aspectRatio: "8:1",
+        imageSize: "8K",
+        background: "opaque",
+        allowFallback: true,
+      },
       undefined,
       undefined,
       toolCtx,
@@ -1246,7 +1291,212 @@ async function main() {
       }
     }
     assert(!invalidParamFetched, "invalid aspectRatio / imageSize never hits network");
+
+    // 7. Image hard quota rotates only imageActiveAccountId without touching activeAccountId, auth.json, or coding quota;
+    // transient ECONNRESET retries on the same image account; active-only stays pinned.
+    const imgIsolationDir = await mkdtemp(join(tmpdir(), "pi-antigravity-image-isolation-"));
+    try {
+      _setImageRetryDelayMs(0);
+      clearAccountSessionCache();
+      process.env.PI_CODING_AGENT_DIR = imgIsolationDir;
+      await writeFile(
+        join(imgIsolationDir, "auth.json"),
+        JSON.stringify({
+          antigravity: {
+            type: "oauth",
+            access: "tok-a",
+            refresh: "ref-a",
+            expires: 8_000_000_000_000_000,
+            projectId: "proj-a",
+            email: "alice@example.com",
+          },
+        }),
+        "utf8",
+      );
+      await writeFile(
+        join(imgIsolationDir, "pi-antigravity.json"),
+        JSON.stringify({
+          version: 1,
+          activeAccountId: "alice@example.com",
+          accounts: {
+            "alice@example.com": {
+              accountId: "alice@example.com",
+              email: "alice@example.com",
+              access: "tok-a",
+              refresh: "ref-a",
+              expires: 8_000_000_000_000_000,
+              projectId: "proj-a",
+              addedAt: 1000,
+              lastUsedAt: 1000,
+            },
+            "bob@example.com": {
+              accountId: "bob@example.com",
+              email: "bob@example.com",
+              access: "tok-b",
+              refresh: "ref-b",
+              expires: 8_000_000_000_000_000,
+              projectId: "proj-b",
+              addedAt: 2000,
+              lastUsedAt: 2000,
+            },
+          },
+        }),
+        "utf8",
+      );
+
+      const seenAuthTokens: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        seenAuthTokens.push(tok);
+        if (tok === "tok-a") {
+          return new Response("Individual quota reached. Resets in 4h.", { status: 429 });
+        }
+        return new Response(imageSse(png) + "data: [DONE]\n", { status: 200 });
+      };
+
+      const isoCtx = {
+        cwd: imgIsolationDir,
+        modelRegistry: { getApiKeyForProvider: async () => apiKey },
+      } as unknown as ExtensionContext;
+      const rotatedRes = await imageTool.execute(
+        "call-img-quota-rotate",
+        { prompt: "isolated image quota", path: "iso.png" },
+        undefined,
+        undefined,
+        isoCtx,
+      );
+      const rotatedText =
+        rotatedRes.content[0]?.type === "text" ? rotatedRes.content[0].text : "";
+      const rotatedDetails = rotatedRes.details as Record<string, unknown>;
+      assert(
+        seenAuthTokens.join(",") === "tok-a,tok-b",
+        `expected single hard-quota rotation tok-a -> tok-b, got ${seenAuthTokens.join(",")}`,
+      );
+      assert(
+        rotatedText.includes("account: b***b@example.com") &&
+          rotatedDetails.account === "b***b@example.com",
+        `expected masked image account label in output/details: ${rotatedText}`,
+      );
+
+      const diskStore = JSON.parse(
+        await readFile(join(imgIsolationDir, "pi-antigravity.json"), "utf8"),
+      ) as { activeAccountId?: string; imageActiveAccountId?: string };
+      assert(
+        diskStore.activeAccountId === "alice@example.com" &&
+          diskStore.imageActiveAccountId === "bob@example.com",
+        "image quota rollover updated imageActiveAccountId without changing activeAccountId",
+      );
+      const diskAuth = JSON.parse(await readFile(join(imgIsolationDir, "auth.json"), "utf8")) as {
+        antigravity?: { email?: string; access?: string };
+      };
+      assert(
+        diskAuth.antigravity?.email === "alice@example.com" &&
+          diskAuth.antigravity?.access === "tok-a",
+        "image quota rollover left auth.json untouched on main account",
+      );
+
+      // Coding model on alice@example.com remains unaffected by image hard_quota.
+      const codingSrc = new PersistentCredentialSource(
+        "gemini-4-hydrogen-low",
+        new HealthStore(join(imgIsolationDir, "antigravity-account-health.json")),
+      );
+      assert(
+        (await codingSrc.current()).token === "tok-a",
+        "coding model stays healthy on alice@example.com after image quota exhaustion",
+      );
+
+      // 4 Doctor reflects separate masked image account with zero network calls.
+      let doctorFetched = false;
+      globalThis.fetch = async () => {
+        doctorFetched = true;
+        return new Response("unexpected", { status: 500 });
+      };
+      const docSnap = buildDoctorSnapshot();
+      assert(
+        docSnap.imageAccountLabel === "b***b@example.com" &&
+          formatDoctorTab(docSnap).includes("b***b@example.com") &&
+          formatDoctorReport(docSnap).includes("imageAccount=b***b@example.com") &&
+          !formatDoctorReport(docSnap).includes("bob@example.com") &&
+          !doctorFetched,
+        "4 Doctor shows masked imageAccount with zero network calls",
+      );
+
+      // Transient ECONNRESET retries on the SAME image account (bob) without rotating.
+      const transientTokens: string[] = [];
+      let transientCount = 0;
+      globalThis.fetch = async (_input, init) => {
+        const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        transientTokens.push(tok);
+        transientCount++;
+        if (transientCount === 1) {
+          throw new Error("read ECONNRESET");
+        }
+        return new Response(imageSse(png) + "data: [DONE]\n", { status: 200 });
+      };
+      await imageTool.execute(
+        "call-img-econnreset-retry",
+        { prompt: "transient retry", path: "retry.png" },
+        undefined,
+        undefined,
+        isoCtx,
+      );
+      assert(
+        transientTokens.join(",") === "tok-b,tok-b" &&
+          loadAccountStore(true).imageActiveAccountId === "bob@example.com",
+        `transient ECONNRESET retried on bob without rotating: ${transientTokens.join(",")}`,
+      );
+
+      // active-only stays pinned to activeAccountId (alice) and does NOT rotate on hard quota
+      // (both pre-existing cooldown and fresh in-flight 429).
+      setGlobalAccountRouting("active-only");
+      const activeOnlyTokens: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const tok = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        activeOnlyTokens.push(tok);
+        return new Response("Individual quota reached. Resets in 4h.", { status: 429 });
+      };
+      try {
+        await imageTool.execute(
+          "call-img-active-only-cooled",
+          { prompt: "active-only pinned cooled", path: "active-only-cooled.png" },
+          undefined,
+          undefined,
+          isoCtx,
+        );
+        fail("expected active-only pre-cooled image hard quota to throw");
+      } catch (err) {
+        assert(
+          err instanceof Error &&
+            activeOnlyTokens.length === 0 &&
+            /No eligible Antigravity credential/.test(err.message) &&
+            loadAccountStore(true).activeAccountId === "alice@example.com",
+          `active-only refused rollover on pre-cooled alice: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      await rm(join(imgIsolationDir, "antigravity-account-health.json"), { force: true });
+      try {
+        await imageTool.execute(
+          "call-img-active-only",
+          { prompt: "active-only pinned", path: "active-only.png" },
+          undefined,
+          undefined,
+          isoCtx,
+        );
+        fail("expected active-only image hard quota to throw");
+      } catch (err) {
+        assert(
+          err instanceof Error &&
+            activeOnlyTokens.join(",") === "tok-a" &&
+            loadAccountStore(true).activeAccountId === "alice@example.com",
+          `active-only stayed pinned to alice without rotating: ${activeOnlyTokens.join(",")}`,
+        );
+      }
+    } finally {
+      await rm(imgIsolationDir, { recursive: true, force: true });
+    }
   } finally {
+    _setImageRetryDelayMs(undefined);
+    clearAccountSessionCache();
     globalThis.fetch = originalFetch;
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

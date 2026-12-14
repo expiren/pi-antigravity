@@ -30,9 +30,12 @@ export type StoredAccount = AntigravityOAuthCredentials & {
   lastUsedAt: number;
 };
 
-type AccountsFile = {
+export type StickyTarget = "global" | "image";
+
+export type AccountsFile = {
   version: 1;
   activeAccountId?: string;
+  imageActiveAccountId?: string;
   accounts: Record<string, StoredAccount>;
 };
 
@@ -106,9 +109,12 @@ function normalizeStore(value: Record<string, unknown> | undefined): AccountsFil
       : typeof value.activeEmail === "string"
         ? value.activeEmail
         : undefined;
+  const imageActiveAccountId =
+    typeof value.imageActiveAccountId === "string" ? value.imageActiveAccountId.trim() : undefined;
   return {
     version: 1,
     activeAccountId: activeAccountId && accounts[activeAccountId] ? activeAccountId : undefined,
+    ...(imageActiveAccountId && accounts[imageActiveAccountId] ? { imageActiveAccountId } : {}),
     accounts,
   };
 }
@@ -130,7 +136,10 @@ export function loadAccountStore(strict = false): AccountsFile {
 }
 
 function saveAccountStore(store: AccountsFile): void {
-  updateAntigravitySettings(store);
+  updateAntigravitySettings({
+    ...store,
+    imageActiveAccountId: store.imageActiveAccountId,
+  });
 }
 
 function accountIdFor(credentials: OAuthCredentials): string {
@@ -333,6 +342,9 @@ export function updateRememberedAccount(
   store.accounts[account.accountId] = account;
   if (store.activeAccountId === existing.accountId) {
     store.activeAccountId = account.accountId;
+  }
+  if (store.imageActiveAccountId === existing.accountId) {
+    store.imageActiveAccountId = account.accountId;
   }
   saveAccountStore(store);
 }
@@ -664,9 +676,13 @@ export async function removeAccount(selector: string): Promise<StoredAccount | u
     store.activeAccountId = next?.accountId;
     writeActiveCredential(next);
   }
+  if (store.imageActiveAccountId === accountId) {
+    store.imageActiveAccountId = undefined;
+  }
   if (hadOverride) {
     updateAntigravitySettings({
       ...store,
+      imageActiveAccountId: store.imageActiveAccountId,
       accountRoutingOverrides: Object.keys(overrides).length > 0 ? overrides : undefined,
     });
   } else {
@@ -711,6 +727,7 @@ export type RolloverResult = {
 };
 
 export type RolloverOptions = {
+  stickyTarget?: StickyTarget;
   selectCandidate?: (
     accounts: readonly StoredAccount[],
     activeAccountId: string | undefined,
@@ -728,15 +745,19 @@ const inFlightRollovers = new Map<string, Promise<RolloverResult | undefined>>()
 /**
  * Coalesced, race-safe sequential rollover from `fromAccountId` to the next healthy
  * account. Concurrent callers for the same source account share one rollover attempt,
- * and if a sibling already advanced `activeAccountId`, adopters use it without switching twice.
+ * and if a sibling already advanced the target account pointer, adopters use it without switching twice.
  */
 export async function rolloverActiveAccountDetails(
   fromAccountId: string,
   options?: RolloverOptions,
 ): Promise<RolloverResult | undefined> {
-  const key = cacheKey(fromAccountId);
+  const stickyTarget: StickyTarget = options?.stickyTarget ?? "global";
+  const key = `${stickyTarget}:${cacheKey(fromAccountId)}`;
   const existingFlight = inFlightRollovers.get(key);
   if (existingFlight) return existingFlight;
+
+  const targetAccountId = (store: AccountsFile): string | undefined =>
+    stickyTarget === "image" ? (store.imageActiveAccountId ?? store.activeAccountId) : store.activeAccountId;
 
   const execute = async (): Promise<RolloverResult | undefined> => {
     const excludedIds = new Set(options?.excludedAccountIds);
@@ -744,16 +765,18 @@ export async function rolloverActiveAccountDetails(
     const excludedTokens = new Set(options?.excludedTokens);
 
     const store = loadAccountStore(true);
-    const currentActiveId = store.activeAccountId;
-    if (currentActiveId && currentActiveId !== fromAccountId) {
-      const adopted = store.accounts[currentActiveId];
+    const currentTargetId = targetAccountId(store);
+    if (currentTargetId && currentTargetId !== fromAccountId) {
+      const adopted = store.accounts[currentTargetId];
       if (adopted && !excludedIds.has(adopted.accountId) && !excludedTokens.has(adopted.access)) {
         try {
           const freshAdopted = await ensureFresh(adopted);
           if (freshAdopted !== adopted) {
             store.accounts[freshAdopted.accountId] = freshAdopted;
             saveAccountStore(store);
-            writeActiveCredential(freshAdopted);
+            if (stickyTarget === "global") {
+              writeActiveCredential(freshAdopted);
+            }
           }
           return { account: freshAdopted, apiKey: apiKeyFor(freshAdopted), hopsUsed: 1 };
         } catch (err) {
@@ -773,7 +796,7 @@ export async function rolloverActiveAccountDetails(
       const candidate = options?.selectCandidate
         ? options.selectCandidate(
             Object.values(store.accounts),
-            store.activeAccountId,
+            targetAccountId(store),
             excludedIds,
             excludedTokens,
           )
@@ -802,17 +825,17 @@ export async function rolloverActiveAccountDetails(
       }
 
       const latestStore = loadAccountStore(true);
-      const latestActiveId = latestStore.activeAccountId;
-      if (latestActiveId && latestActiveId !== fromAccountId) {
-        const existingActive = latestStore.accounts[latestActiveId];
+      const latestTargetId = targetAccountId(latestStore);
+      if (latestTargetId && latestTargetId !== fromAccountId) {
+        const existingTarget = latestStore.accounts[latestTargetId];
         if (
-          existingActive &&
-          !excludedIds.has(existingActive.accountId) &&
-          !excludedTokens.has(existingActive.access)
+          existingTarget &&
+          !excludedIds.has(existingTarget.accountId) &&
+          !excludedTokens.has(existingTarget.access)
         ) {
           return {
-            account: existingActive,
-            apiKey: apiKeyFor(existingActive),
+            account: existingTarget,
+            apiKey: apiKeyFor(existingTarget),
             hopsUsed: attempts + 1,
           };
         }
@@ -820,9 +843,14 @@ export async function rolloverActiveAccountDetails(
 
       const updated: StoredAccount = { ...fresh, lastUsedAt: Date.now() };
       latestStore.accounts[updated.accountId] = updated;
-      latestStore.activeAccountId = updated.accountId;
-      saveAccountStore(latestStore);
-      writeActiveCredential(updated);
+      if (stickyTarget === "image") {
+        latestStore.imageActiveAccountId = updated.accountId;
+        saveAccountStore(latestStore);
+      } else {
+        latestStore.activeAccountId = updated.accountId;
+        saveAccountStore(latestStore);
+        writeActiveCredential(updated);
+      }
       return { account: updated, apiKey: apiKeyFor(updated), hopsUsed: attempts + 1 };
     }
 

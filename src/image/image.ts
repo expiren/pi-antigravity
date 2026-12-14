@@ -192,8 +192,12 @@ export function resolveImageSavePath(
   return `${target.slice(0, -currentExt.length)}${suffix}${currentExt}`;
 }
 
-export function imageModelCandidates(preferred?: string): string[] {
+export function imageModelCandidates(
+  preferred?: string,
+  options?: { allowFallback?: boolean },
+): string[] {
   const id = assertSafeImageModel(preferred?.trim() || DEFAULT_IMAGE_MODEL);
+  if (!options?.allowFallback) return [id];
   return [id, ...IMAGE_MODEL_CANDIDATES.filter((candidate) => candidate !== id)];
 }
 
@@ -364,7 +368,15 @@ export type ImageRequestResult =
       modelVersion?: string;
       imageSize?: ImageSizeTier;
     }
-  | { ok: false; aborted: boolean; message: string };
+  | {
+      ok: false;
+      aborted: boolean;
+      message: string;
+      status?: number;
+      body?: string;
+      headers?: Headers;
+      timeout?: boolean;
+    };
 
 function chunkModelVersion(chunk: StreamGenerateChunk): string | undefined {
   const nested = chunk.response;
@@ -532,7 +544,15 @@ export async function requestAntigravityImage(options: {
     signal: options.signal,
   });
   if (!streamed.ok) {
-    return { ok: false, aborted: streamed.aborted, message: streamed.message };
+    return {
+      ok: false,
+      aborted: streamed.aborted,
+      message: streamed.message,
+      ...(streamed.status !== undefined ? { status: streamed.status } : {}),
+      ...(streamed.body !== undefined ? { body: streamed.body } : {}),
+      ...(streamed.headers ? { headers: streamed.headers } : {}),
+      ...(streamed.timeout ? { timeout: true } : {}),
+    };
   }
   const parsed = imagesFromChunks(streamed.chunks);
   if (!parsed.images.length) {

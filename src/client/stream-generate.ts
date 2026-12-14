@@ -2,7 +2,11 @@ import { AntigravityRequestType, AntigravityUserAgent } from "../types/enums.js"
 import { antigravityFetch } from "../utils/http.js";
 import { redactSecrets, safeError } from "../utils/security.js";
 import { antigravityRequestEnvelope, isRecord } from "../utils/util.js";
-import type { AgyTransportOptions } from "./agy-transport.js";
+import {
+  AgyResponseHeaderTimeoutError,
+  AgyResponseIdleTimeoutError,
+  type AgyTransportOptions,
+} from "./agy-transport.js";
 import {
   antigravityHeaders,
   endpointCandidates,
@@ -52,6 +56,9 @@ export type StreamGenerateFailure = {
   status?: number;
   /** Already redacted: backend error bodies can echo credentials. */
   message: string;
+  body?: string;
+  headers?: Headers;
+  timeout?: boolean;
   chunks: StreamGenerateChunk[];
 };
 
@@ -71,13 +78,22 @@ function abortedResult(chunks: StreamGenerateChunk[] = []): StreamGenerateFailur
  */
 function failure(
   message: string,
-  extra?: { status?: number; chunks?: StreamGenerateChunk[] },
+  extra?: {
+    status?: number;
+    body?: string;
+    headers?: Headers;
+    timeout?: boolean;
+    chunks?: StreamGenerateChunk[];
+  },
 ): StreamGenerateFailure {
   return {
     ok: false,
     aborted: false,
     status: extra?.status,
     message: redactSecrets(message),
+    ...(extra?.body !== undefined ? { body: redactSecrets(extra.body) } : {}),
+    ...(extra?.headers ? { headers: extra.headers } : {}),
+    ...(extra?.timeout ? { timeout: true } : {}),
     chunks: extra?.chunks ?? [],
   };
 }
@@ -111,13 +127,21 @@ async function readSse(
   response: Response,
   signal: AbortSignal | undefined,
   onChunk: ((chunk: StreamGenerateChunk) => void) | undefined,
-): Promise<{ chunks: StreamGenerateChunk[]; error?: string; aborted?: boolean }> {
+): Promise<{
+  chunks: StreamGenerateChunk[];
+  error?: string;
+  errorStatus?: number;
+  errorBody?: string;
+  aborted?: boolean;
+}> {
   if (!response.body) return { chunks: [], error: "No response body" };
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   const chunks: StreamGenerateChunk[] = [];
-  const processLine = (line: string): string | undefined => {
+  const processLine = (
+    line: string,
+  ): { message: string; status?: number; body?: string } | undefined => {
     if (!line.startsWith("data:")) return undefined;
     const json = line.slice(5).trim();
     if (!json || json === "[DONE]") return undefined;
@@ -134,7 +158,18 @@ async function readSse(
     if (chunk.error) {
       const message = chunk.error.message || JSON.stringify(chunk.error);
       const code = chunk.error.code || chunk.error.status || "unknown";
-      return `Antigravity API error (${code}): ${message}`;
+      const status =
+        typeof chunk.error.code === "number" &&
+        Number.isInteger(chunk.error.code) &&
+        chunk.error.code >= 400 &&
+        chunk.error.code <= 599
+          ? chunk.error.code
+          : undefined;
+      return {
+        message: `Antigravity API error (${code}): ${message}`,
+        status,
+        body: JSON.stringify({ error: chunk.error }),
+      };
     }
     return undefined;
   };
@@ -152,7 +187,14 @@ async function readSse(
         const line = buffer.slice(start, nl);
         start = nl + 1;
         const err = processLine(line);
-        if (err) return { chunks, error: err };
+        if (err) {
+          return {
+            chunks,
+            error: err.message,
+            errorStatus: err.status,
+            errorBody: err.body,
+          };
+        }
       }
       if (start > 0) {
         buffer = buffer.slice(start);
@@ -161,7 +203,14 @@ async function readSse(
     buffer += decoder.decode();
     if (buffer.length > 0) {
       const err = processLine(buffer);
-      if (err) return { chunks, error: err };
+      if (err) {
+        return {
+          chunks,
+          error: err.message,
+          errorStatus: err.status,
+          errorBody: err.body,
+        };
+      }
     }
   } finally {
     reader.releaseLock();
@@ -263,8 +312,13 @@ export async function streamGenerateContent(options: {
         options.transportOptions,
       );
       if (!response.ok) {
-        const message = jsonOrTextError(await response.text()).slice(0, 400);
-        last = failure(message, { status: response.status });
+        const rawBody = await response.text();
+        const message = jsonOrTextError(rawBody).slice(0, 400);
+        last = failure(message, {
+          status: response.status,
+          body: rawBody,
+          headers: response.headers,
+        });
         if (!isRetryableStreamStatus(response.status)) return last;
         options.onRetry?.(message);
         continue;
@@ -272,7 +326,11 @@ export async function streamGenerateContent(options: {
       const parsed = await readSse(response, options.signal, options.onChunk);
       if (parsed.aborted) return abortedResult(parsed.chunks);
       if (parsed.error) {
-        last = failure(parsed.error, { chunks: parsed.chunks });
+        last = failure(parsed.error, {
+          status: parsed.errorStatus,
+          body: parsed.errorBody,
+          chunks: parsed.chunks,
+        });
         if (!options.retryOnStreamError) return last;
         options.onRetry?.(parsed.error);
         continue;
@@ -280,7 +338,11 @@ export async function streamGenerateContent(options: {
       return { ok: true, model: options.model, endpoint, chunks: parsed.chunks };
     } catch (error) {
       if (options.signal?.aborted) return abortedResult();
-      last = failure(safeError(error));
+      const timeout =
+        error instanceof AgyResponseHeaderTimeoutError ||
+        error instanceof AgyResponseIdleTimeoutError ||
+        (error instanceof Error && /timed?\s*out/i.test(error.message));
+      last = failure(safeError(error), { timeout });
       options.onRetry?.(last.message);
     }
   }

@@ -1,8 +1,12 @@
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { StringEnum, Type } from "@earendil-works/pi-ai";
+import { loadAccountStore } from "../auth/accounts.js";
 import { AnalyzeFileSchema, executeAnalyzeFile } from "../files/index.js";
+import { classifyHealthFailure } from "../health/classification.js";
 import { PersistentCredentialSource } from "../runtime/persistent-credential-source.js";
 import { loadAntigravitySettings, updateAntigravitySettings } from "../settings.js";
+import type { CredentialFailure } from "../types/types.js";
+import { maskAccountLabel } from "../utils/security.js";
 import {
   assertSafeAspectRatio,
   assertSafeBackgroundMode,
@@ -185,13 +189,20 @@ type PreferredImage = {
   background?: ImageBackgroundMode;
 };
 
+let imageRetryDelayMs = 2000;
+
+/** Test hook: adjust retry backoff delay for deterministic image retry tests. */
+export function _setImageRetryDelayMs(ms: number | undefined): void {
+  imageRetryDelayMs = ms ?? 2000;
+}
+
 /**
- * Preference order for the tool only, with account rotation on quota errors.
- * Uses PersistentCredentialSource so image generation rotates through the full
- * account pool on 429 / quota exhaustion, matching the chat streaming path.
+ * Preference order for the tool only, with account rotation on hard quota or permanent auth errors.
+ * Uses PersistentCredentialSource so image generation rotates through the image sticky pointer
+ * without switching the main coding account.
  *
- * Each model candidate is attempted up to MAX_RETRIES_PER_ATTEMPT times for
- * transient (non-quota) failures before moving to the next candidate or account.
+ * Each model candidate is attempted up to maxRetriesPerAttempt times for
+ * transient (non-quota, non-auth) failures on the same image account.
  */
 async function generateWithPreference(options: {
   credentialSource: PersistentCredentialSource;
@@ -202,9 +213,10 @@ async function generateWithPreference(options: {
   background?: string;
   images?: Array<{ data: string; mimeType: string }>;
   model?: string;
+  allowFallback?: boolean;
   signal?: AbortSignal;
 }): Promise<PreferredImage> {
-  const candidates = imageModelCandidates(options.model);
+  const candidates = imageModelCandidates(options.model, { allowFallback: options.allowFallback });
   const requestedModel = candidates[0] ?? DEFAULT_IMAGE_MODEL;
   const aspectRatio =
     options.aspectRatio !== undefined ? assertSafeAspectRatio(options.aspectRatio) : undefined;
@@ -219,16 +231,18 @@ async function generateWithPreference(options: {
   const triedTokens = new Set<string>();
   const maxRotations = 10;
   const maxRetriesPerAttempt = 3;
-  const retryDelayMs = 2000;
   let rotations = 0;
   let lastError = "Antigravity image generation failed.";
-  let lastModelId = requestedModel;
+  let lastObservation: CredentialFailure | undefined;
 
   let creds = await options.credentialSource.current();
   triedTokens.add(creds.token);
 
   while (true) {
+    let rotatableObservation: CredentialFailure | undefined;
+    let stopCandidates = false;
     for (const id of candidates) {
+      if (stopCandidates) break;
       if (options.signal?.aborted) throw new Error("Request was aborted");
 
       for (let retry = 0; retry < maxRetriesPerAttempt; retry++) {
@@ -262,29 +276,43 @@ async function generateWithPreference(options: {
         }
         if (attempted.aborted) throw new Error("Request was aborted");
         lastError = attempted.message;
-        lastModelId = id;
+        const observation: CredentialFailure = {
+          runtimeModel: id,
+          projectId: creds.projectId ?? "",
+          ...(attempted.status !== undefined ? { status: attempted.status } : {}),
+          body: attempted.body ?? attempted.message,
+          ...(attempted.headers ? { headers: attempted.headers } : {}),
+          ...(attempted.timeout ? { timeout: true } : {}),
+        };
+        lastObservation = observation;
 
-        const isQuota = /quota|resource.+exhausted|rate.?limit|429/i.test(lastError);
-        if (isQuota) break;
+        const classified = classifyHealthFailure({
+          ...observation,
+          now: Date.now(),
+        });
+        if (classified.status === "auth_error") {
+          rotatableObservation = observation;
+          stopCandidates = true;
+          break;
+        }
+        if (classified.status === "hard_quota") {
+          rotatableObservation = observation;
+          break;
+        }
 
         // 404 / not-found: model does not exist on this endpoint, skip to next candidate.
-        if (/not.?found|404/i.test(lastError)) break;
+        if (attempted.status === 404 || /not.?found|404/i.test(lastError)) break;
 
-        if (retry < maxRetriesPerAttempt - 1) {
-          await new Promise((resolve) => setTimeout(resolve, retryDelayMs * (retry + 1)));
+        if (retry < maxRetriesPerAttempt - 1 && imageRetryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, imageRetryDelayMs * (retry + 1)));
         }
       }
     }
 
-    const isQuotaError = /quota|resource.+exhausted|rate.?limit|429/i.test(lastError);
-    if (!isQuotaError || rotations >= maxRotations) break;
+    const failureObservation = rotatableObservation ?? lastObservation;
+    if (!failureObservation || rotations >= maxRotations) break;
 
-    const canRetry = await options.credentialSource.failed({
-      runtimeModel: lastModelId,
-      projectId: creds.projectId ?? "",
-      status: 429,
-      body: lastError,
-    });
+    const canRetry = await options.credentialSource.failed(failureObservation);
     if (!canRetry) break;
 
     const next = await options.credentialSource.rotate(triedTokens);
@@ -386,6 +414,12 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
           description: `Image model id. Default: ${DEFAULT_IMAGE_MODEL}.`,
         }),
       ),
+      allowFallback: Type.Optional(
+        Type.Boolean({
+          description:
+            "Allow falling back to gemini-3.1-flash-image if the requested model fails (default false). Fallback drops 8K, extreme ratios, thinkingLevel, and transparent background.",
+        }),
+      ),
       path: Type.Optional(
         Type.String({
           description: "Project-relative file or directory to save the image.",
@@ -393,12 +427,13 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
       ),
     }),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      // Use PersistentCredentialSource for account rotation, same as chat streaming.
-      // Fall back to the host-provided single key only if parseApiKey works.
+      // Use PersistentCredentialSource with stickyTarget: "image" so image quota rotation
+      // updates only imageActiveAccountId without switching the main coding account.
       const hostKey = await ctx.modelRegistry.getApiKeyForProvider("antigravity");
       if (!hostKey) throw new Error(NO_CREDENTIALS);
-      // Resolve the runtime model for the credential source from the first image candidate.
-      const runtimeModel = imageModelCandidates(params.model)[0] ?? DEFAULT_IMAGE_MODEL;
+      const runtimeModel =
+        imageModelCandidates(params.model, { allowFallback: params.allowFallback })[0] ??
+        DEFAULT_IMAGE_MODEL;
       const aspectRatio =
         params.aspectRatio !== undefined ? assertSafeAspectRatio(params.aspectRatio) : undefined;
       const imageSize =
@@ -409,7 +444,9 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
           : undefined;
       const background =
         params.background !== undefined ? assertSafeBackgroundMode(params.background) : undefined;
-      const credentialSource = new PersistentCredentialSource(runtimeModel);
+      const credentialSource = new PersistentCredentialSource(runtimeModel, {
+        stickyTarget: "image",
+      });
       if (params.path) resolveImageSavePath(ctx.cwd, params.path);
       const images: Array<{ data: string; mimeType: string }> = [];
       if (params.referenceImages?.length) {
@@ -440,15 +477,32 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
         background,
         images: images.length ? images : undefined,
         model: params.model,
+        allowFallback: params.allowFallback,
         signal,
       });
       const savedPaths = await saveGeneratedImages(ctx.cwd, result.images, params.path);
+      const usedAccountId = credentialSource.selectedAccountId();
+      let imageAccountLabel: string | undefined;
+      if (usedAccountId) {
+        try {
+          const store = loadAccountStore(true);
+          if (store.activeAccountId && usedAccountId !== store.activeAccountId) {
+            imageAccountLabel = maskAccountLabel(
+              usedAccountId,
+              store.accounts[usedAccountId]?.email,
+            );
+          }
+        } catch {
+          // Never fail image output if the account label lookup is unavailable.
+        }
+      }
       const servedModel = result.modelVersion || result.model;
       const modelInfo = [
         `model: ${servedModel}`,
         ...(result.model !== result.requestedModel
           ? [`fallback from ${result.requestedModel}`]
           : []),
+        ...(imageAccountLabel ? [`account: ${imageAccountLabel}`] : []),
         ...(result.imageSize ? [`imageSize: ${result.imageSize}`] : []),
         ...(result.thinkingLevel ? [`thinkingLevel: ${result.thinkingLevel}`] : []),
         ...(result.background ? [`background: ${result.background}`] : []),
@@ -467,6 +521,7 @@ export function registerAntigravityTools(pi: ExtensionAPI): void {
           ...(result.model !== result.requestedModel
             ? { fallbackFrom: result.requestedModel }
             : {}),
+          ...(imageAccountLabel ? { account: imageAccountLabel } : {}),
           ...(result.imageSize ? { imageSize: result.imageSize } : {}),
           ...(result.thinkingLevel ? { thinkingLevel: result.thinkingLevel } : {}),
           ...(result.background ? { background: result.background } : {}),

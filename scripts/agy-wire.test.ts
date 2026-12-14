@@ -35,6 +35,7 @@ import {
   stableProjectId,
   streamGenerateContent,
 } from "../src/client/index.js";
+import { healthScope } from "../src/health/scope.js";
 import { HealthPoolError } from "../src/health/selection.js";
 import { HealthStore } from "../src/health/store.js";
 import { getModelEnum } from "../src/models/models.js";
@@ -49,6 +50,7 @@ import {
   setGlobalAccountRouting,
 } from "../src/runtime/index.js";
 import { loadAntigravitySettings } from "../src/settings.js";
+import { _setImageRetryDelayMs } from "../src/tools/index.js";
 import { buildRequest, streamAntigravity } from "../src/stream/stream.js";
 import {
   AntigravityDashboardComponent,
@@ -1244,9 +1246,16 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     expect(canRetryTransient).toBe(false);
     expect(await s1.rotate(new Set(["tok-a"]))).toBeUndefined();
 
-    // During A's transient cooldown, s2 stays pinned (HealthPoolError cooldown) without waking B/C.
+    // During A's transient cooldown, transient_429 is recorded for diagnostics/Doctor,
+    // yet single-account sticky-failover allows immediate retry on A without HealthPoolError lockout or waking B/C.
+    const aScope = healthScope("a@example.com", "proj-a", "gemini-4-hydrogen-low");
+    const transientRec = Object.values(store.snapshot().records).find(
+      (rec) => rec.accountId === aScope.accountId && rec.model === aScope.model,
+    );
+    expect(transientRec?.status).toBe("transient_429");
+    expect((transientRec?.cooldownUntil ?? 0) > now).toBe(true);
     const s2 = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
-    await expect(s2.current()).rejects.toThrow(HealthPoolError);
+    expect((await s2.current()).token).toBe("tok-a");
     expect(oauthCalls).toEqual([]);
 
     now += 61_000;
@@ -2008,4 +2017,269 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     expect(resolveAccountRouting("alice@example.com").mode).toBe("pool");
     expect(oauthCount).toBe(0);
   });
+
+  it("ECONNRESET / temporary_unavailable never locks out sole active account in sticky-failover or active-only while pool mode still cools down", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "b@example.com", access: "expired-b", refresh: "ref-b", expires: 0 },
+      ],
+      "a@example.com",
+    );
+
+    let oauthCalls = 0;
+    _setOAuthFetch(async () => {
+      oauthCalls++;
+      return new Response("unexpected refresh", { status: 500 });
+    });
+
+    let now = Date.now() - 1_000_000;
+    const store = new HealthStore(join(dir, "antigravity-account-health.json"), {
+      now: () => now,
+    });
+    const s1 = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    await s1.current();
+    const canRotate = await s1.failed({
+      runtimeModel: "gemini-4-hydrogen-low",
+      projectId: "proj-a",
+      body: "read ECONNRESET",
+    });
+    expect(canRotate).toBe(false);
+
+    // Observation is recorded in HealthStore for diagnostics/Doctor.
+    const aScope = healthScope("a@example.com", "proj-a", "gemini-4-hydrogen-low");
+    const rec = Object.values(store.snapshot().records).find(
+      (r) => r.accountId === aScope.accountId && r.model === aScope.model,
+    );
+    expect(rec?.status).toBe("temporary_unavailable");
+    expect((rec?.cooldownUntil ?? 0) > now).toBe(true);
+
+    // Immediate retry in sticky-failover succeeds on pinned A without HealthPoolError or waking B.
+    const s2 = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    expect((await s2.current()).token).toBe("tok-a");
+
+    // Same in active-only mode (even after recording another ECONNRESET).
+    setGlobalAccountRouting("active-only");
+    const s3 = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    await s3.current();
+    await s3.failed({
+      runtimeModel: "gemini-4-hydrogen-low",
+      projectId: "proj-a",
+      body: "socket hang up / ECONNRESET",
+    });
+    const s4 = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    expect((await s4.current()).token).toBe("tok-a");
+    expect(oauthCalls).toBe(0);
+
+    // Pool mode still enforces temporary_unavailable cooldown against single-account pool.
+    const singleDir = seedAccountsStore(
+      [{ id: "only@example.com", access: "tok-only", refresh: "ref-only" }],
+      "only@example.com",
+      { accountRouting: "pool" },
+    );
+    const singleStore = new HealthStore(join(singleDir, "antigravity-account-health.json"), {
+      now: () => now,
+    });
+    const p1 = new PersistentCredentialSource("gemini-4-hydrogen-low", singleStore, () => now);
+    await p1.current();
+    await p1.failed({
+      runtimeModel: "gemini-4-hydrogen-low",
+      projectId: "proj-only",
+      body: "read ECONNRESET",
+    });
+    const p2 = new PersistentCredentialSource("gemini-4-hydrogen-low", singleStore, () => now);
+    await expect(p2.current()).rejects.toThrow(HealthPoolError);
+  }, 15_000);
+
+  it("sticky-failover triggers coalesced rollover at request start when activeAccountId already has hard_quota or auth_error, while active-only refuses", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "a@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "b@example.com", access: "expired-b", refresh: "ref-b", expires: 0 },
+        { id: "c@example.com", access: "expired-c", refresh: "ref-c", expires: 0 },
+      ],
+      "a@example.com",
+    );
+
+    const refreshedRefs: string[] = [];
+    _setOAuthFetch(async (_input, init) => {
+      const body = String(init?.body ?? "");
+      const ref = decodeURIComponent(/refresh_token=([^&]+)/.exec(body)?.[1] ?? "");
+      refreshedRefs.push(ref);
+      await new Promise((r) => setTimeout(r, 10));
+      return Response.json({
+        access_token: `fresh-${ref.replace("ref-", "")}`,
+        expires_in: 3600,
+      });
+    });
+
+    let now = Date.now() - 100_000;
+    const store = new HealthStore(join(dir, "antigravity-account-health.json"), {
+      now: () => now,
+    });
+    const seed = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    await seed.current();
+    await seed.failed({
+      runtimeModel: "gemini-4-hydrogen-low",
+      projectId: "proj-a",
+      status: 429,
+      body: "Individual quota reached. Resets in 4h.",
+    });
+
+    // In active-only mode, pre-cooled hard_quota must still fail with HealthPoolError without waking B.
+    setGlobalAccountRouting("active-only");
+    const activeOnlySrc = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    await expect(activeOnlySrc.current()).rejects.toThrow(HealthPoolError);
+    expect(refreshedRefs).toEqual([]);
+
+    // In sticky-failover, 3 concurrent requests on pre-cooled A coalesce into 1 rollover A -> B.
+    setGlobalAccountRouting("sticky-failover");
+    const [k1, k2, k3] = await Promise.all([
+      new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now).current(),
+      new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now).current(),
+      new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now).current(),
+    ]);
+    expect([k1.token, k2.token, k3.token]).toEqual(["fresh-b", "fresh-b", "fresh-b"]);
+    expect(refreshedRefs).toEqual(["ref-b"]);
+    expect(loadAccountStore().activeAccountId).toBe("b@example.com");
+
+    // Respects maxStickyHops when consecutive accounts are pre-cooled.
+    process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "1";
+    const seedB = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    await seedB.current();
+    await seedB.failed({
+      runtimeModel: "gemini-4-hydrogen-low",
+      projectId: "proj-b",
+      status: 403,
+      body: "Your account is not eligible for Gemini Code Assist at this time.",
+    });
+    const hopSrc = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    const hopped = await hopSrc.current();
+    expect(hopped.token).toBe("fresh-c");
+    // After hopSrc used 1 hop (B -> C), a runtime hard_quota on C cannot hop again (maxStickyHops=1).
+    expect(
+      await hopSrc.failed({
+        runtimeModel: "gemini-4-hydrogen-low",
+        projectId: "proj-c",
+        status: 429,
+        body: "Individual quota reached. Resets in 4h.",
+      }),
+    ).toBe(false);
+    expect(await hopSrc.rotate(new Set(["fresh-c"]))).toBeUndefined();
+  }, 15_000);
+
+  it("stickyTarget: image coalesces imageActiveAccountId rollover without touching activeAccountId, auth.json, or coding quota, cleans up on removeAccount, and shows in 4 Doctor", async () => {
+    const dir = seedAccountsStore(
+      [
+        { id: "alice@example.com", access: "tok-a", refresh: "ref-a" },
+        { id: "bob@example.com", access: "expired-b", refresh: "ref-b", expires: 0 },
+        { id: "carol@example.com", access: "expired-c", refresh: "ref-c", expires: 0 },
+      ],
+      "alice@example.com",
+    );
+
+    const refreshedRefs: string[] = [];
+    _setOAuthFetch(async (_input, init) => {
+      const body = String(init?.body ?? "");
+      const ref = decodeURIComponent(/refresh_token=([^&]+)/.exec(body)?.[1] ?? "");
+      refreshedRefs.push(ref);
+      await new Promise((r) => setTimeout(r, 10));
+      return Response.json({
+        access_token: `fresh-${ref.replace("ref-", "")}`,
+        expires_in: 3600,
+      });
+    });
+    _setAgyTransport(async () => new Response("unexpected transport", { status: 500 }));
+    _setImageRetryDelayMs(0);
+
+    let now = Date.now() - 100_000;
+    const store = new HealthStore(join(dir, "antigravity-account-health.json"), {
+      now: () => now,
+    });
+
+    // Concurrent image sources hit hard quota on alice -> coalesce into single image rollover A -> B.
+    const img1 = new PersistentCredentialSource("gemini-nano-banana-3", store, () => now, {
+      stickyTarget: "image",
+    });
+    const img2 = new PersistentCredentialSource("gemini-nano-banana-3", store, () => now, {
+      stickyTarget: "image",
+    });
+    expect((await img1.current()).token).toBe("tok-a");
+    expect((await img2.current()).token).toBe("tok-a");
+
+    expect(
+      await img1.failed({
+        runtimeModel: "gemini-nano-banana-3",
+        projectId: "proj-a",
+        status: 429,
+        body: "Individual quota reached. Resets in 4h.",
+      }),
+    ).toBe(true);
+    expect(
+      await img2.failed({
+        runtimeModel: "gemini-nano-banana-3",
+        projectId: "proj-a",
+        status: 429,
+        body: "Individual quota reached. Resets in 4h.",
+      }),
+    ).toBe(true);
+
+    const [rot1, rot2] = await Promise.all([
+      img1.rotate(new Set(["tok-a"])),
+      img2.rotate(new Set(["tok-a"])),
+    ]);
+    expect([rot1?.token, rot2?.token]).toEqual(["fresh-b", "fresh-b"]);
+    expect(refreshedRefs).toEqual(["ref-b"]);
+
+    // Only imageActiveAccountId changed; activeAccountId and auth.json remain on alice; carol untouched.
+    const acctDisk = JSON.parse(readFileSync(join(dir, "pi-antigravity.json"), "utf8")) as {
+      activeAccountId?: string;
+      imageActiveAccountId?: string;
+    };
+    expect(acctDisk.activeAccountId).toBe("alice@example.com");
+    expect(acctDisk.imageActiveAccountId).toBe("bob@example.com");
+    const authDisk = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")) as {
+      antigravity?: { email?: string; access?: string };
+    };
+    expect(authDisk.antigravity?.email).toBe("alice@example.com");
+    expect(authDisk.antigravity?.access).toBe("tok-a");
+    expect(loadAccountStore().accounts["carol@example.com"]?.access).toBe("expired-c");
+
+    // Image failure record is model-scoped (never projectWide), so coding model on alice is unaffected.
+    const imgRec = Object.values(store.snapshot().records).find(
+      (r) => r.model === "gemini-nano-banana-3" && r.status === "hard_quota",
+    );
+    expect(imgRec).toBeDefined();
+    expect(imgRec?.projectWide).toBe(false);
+    const codingSrc = new PersistentCredentialSource("gemini-4-hydrogen-low", store, () => now);
+    expect((await codingSrc.current()).token).toBe("tok-a");
+
+    // 4 Doctor shows masked image account with zero network calls.
+    const docSnap = buildDoctorSnapshot();
+    expect(docSnap.activeAccountLabel).toBe("a***e@example.com");
+    expect(docSnap.imageAccountLabel).toBe("b***b@example.com");
+    expect(formatDoctorTab(docSnap)).toContain("Image account");
+    expect(formatDoctorTab(docSnap)).toContain("b***b@example.com");
+    expect(formatDoctorReport(docSnap)).toContain("imageAccount=b***b@example.com");
+    expect(formatDoctorReport(docSnap)).not.toContain("bob@example.com");
+
+    // active-only mode stays pinned to activeAccountId even when imageActiveAccountId points elsewhere.
+    setGlobalAccountRouting("active-only");
+    const activeOnlyImg = new PersistentCredentialSource("gemini-nano-banana-3", store, () => now, {
+      stickyTarget: "image",
+    });
+    expect((await activeOnlyImg.current()).token).toBe("tok-a");
+    setGlobalAccountRouting("sticky-failover");
+
+    // removeAccount clears stale imageActiveAccountId.
+    await removeAccount("bob@example.com");
+    const afterRemove = JSON.parse(readFileSync(join(dir, "pi-antigravity.json"), "utf8")) as {
+      activeAccountId?: string;
+      imageActiveAccountId?: string;
+    };
+    expect(afterRemove.activeAccountId).toBe("alice@example.com");
+    expect(afterRemove.imageActiveAccountId).toBeUndefined();
+    const sameSnap = buildDoctorSnapshot();
+    expect(sameSnap.imageAccountLabel).toBe("a***e@example.com (same as active)");
+  }, 15_000);
 });

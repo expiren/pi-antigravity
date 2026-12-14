@@ -57,7 +57,7 @@ import {
   type DashboardColorizer,
   type ThemeLike,
 } from "../usage/index.js";
-import { maskEmail, redactSecrets } from "../utils/index.js";
+import { maskAccountLabel, maskEmail, redactSecrets } from "../utils/index.js";
 import { emitCommandOutput } from "./output.js";
 
 export type DashboardTabId = "accounts" | "models" | "tools" | "doctor";
@@ -76,6 +76,7 @@ export const DASHBOARD_TABS: readonly {
 export type DoctorSnapshot = {
   provider: string;
   activeAccountLabel: string;
+  imageAccountLabel?: string;
   linkedAccountsCount: number;
   routingMode?: AccountRoutingMode;
   routingSource?: AccountRoutingSource;
@@ -149,10 +150,17 @@ export function buildDoctorSnapshot(
   const store = loadAccountStore(true);
   const accounts = Object.values(store.accounts);
   const active = store.activeAccountId ? store.accounts[store.activeAccountId] : undefined;
-  const activeAccountLabel = active
-    ? maskEmail(active.email) ||
-      (active.accountId.includes("@") ? maskEmail(active.accountId) : "[redacted-account]")
-    : "none";
+  const activeAccountLabel = active ? maskAccountLabel(active.accountId, active.email) : "none";
+  const effectiveImageId =
+    store.imageActiveAccountId && store.accounts[store.imageActiveAccountId]
+      ? store.imageActiveAccountId
+      : store.activeAccountId;
+  const imageAccount = effectiveImageId ? store.accounts[effectiveImageId] : undefined;
+  const imageAccountLabel = !imageAccount
+    ? "none"
+    : active && imageAccount.accountId === active.accountId
+      ? `${maskAccountLabel(imageAccount.accountId, imageAccount.email)} (same as active)`
+      : maskAccountLabel(imageAccount.accountId, imageAccount.email);
   const toolStates = getAntigravityToolStates();
   const activeSessionSet =
     pi && typeof pi.getActiveTools === "function" ? new Set(pi.getActiveTools()) : undefined;
@@ -180,6 +188,7 @@ export function buildDoctorSnapshot(
   return {
     provider: PROVIDER_ID,
     activeAccountLabel: activeAccountLabel || "none",
+    imageAccountLabel,
     linkedAccountsCount: accounts.length,
     routingMode: resolvedRouting.mode,
     routingSource: resolvedRouting.source,
@@ -223,6 +232,7 @@ export function formatDoctorReport(snapshot: DoctorSnapshot): string {
     `lastProjectId=${snapshot.projectId}`,
     `linkedAccounts=${snapshot.linkedAccountsCount || "none"}`,
     `activeAccount=${snapshot.activeAccountLabel}`,
+    `imageAccount=${snapshot.imageAccountLabel ?? "none"}`,
     `routingMode=${snapshot.routingMode ?? DEFAULT_ACCOUNT_ROUTING}`,
     `routingSource=${snapshot.routingSource ?? "default"}`,
     `routingGlobalMode=${snapshot.routingGlobalMode ?? DEFAULT_ACCOUNT_ROUTING}`,
@@ -501,6 +511,7 @@ export function formatDoctorTab(
   const rows: [string, string, boolean?][] = [
     ["Provider", `${snapshot.provider} (native-streamSimple)`],
     ["Account", `${snapshot.activeAccountLabel} (${snapshot.linkedAccountsCount} linked)`],
+    ["Image account", snapshot.imageAccountLabel ?? "none"],
     ["Routing", routingSummary],
     ["Tools", toolsSummary],
     ["Last model", snapshot.resolvedRuntimeModel],
