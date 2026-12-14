@@ -41,7 +41,9 @@ function isStickyRolloverFailure(failure: HealthFailure): boolean {
   return (
     failure.status === "hard_quota" ||
     (failure.status === "auth_error" &&
-      (failure.reason === "account_ineligible" || failure.reason === "authentication_required"))
+      (failure.reason === "account_ineligible" ||
+        failure.reason === "authentication_required" ||
+        failure.reason === "authorization_denied"))
   );
 }
 
@@ -49,7 +51,9 @@ function isStickyRolloverRecord(record: Pick<HealthRecord, "status" | "reason">)
   return (
     record.status === "hard_quota" ||
     (record.status === "auth_error" &&
-      (record.reason === "account_ineligible" || record.reason === "authentication_required"))
+      (record.reason === "account_ineligible" ||
+        record.reason === "authentication_required" ||
+        record.reason === "authorization_denied"))
   );
 }
 
@@ -192,7 +196,8 @@ export class PersistentCredentialSource implements CredentialSource {
       },
     });
     if (!result) return undefined;
-    this.stickyHops += result.hopsUsed;
+    this.stickyHops +=
+      result.account.accountId !== fromAccountId ? Math.max(1, result.hopsUsed) : result.hopsUsed;
     this.accountId = result.account.accountId;
     this.triedIds.add(result.account.accountId);
     this.scope = healthScope(result.account.accountId, result.apiKey.projectId, this.model);
@@ -395,7 +400,19 @@ export class PersistentCredentialSource implements CredentialSource {
       };
       delete state.reservations[this.reservationId];
     });
-    if (failure.reason === "account_ineligible") {
+    if (mode === "active-only") {
+      this.rolloverEligible = false;
+      return false;
+    }
+    const eligible =
+      mode === "sticky-failover"
+        ? isStickyRolloverFailure(failure) && this.stickyHops < resolveMaxStickyHops()
+        : failure.reason === "account_ineligible" || failure.status !== "auth_error";
+    if (
+      failure.reason === "account_ineligible" &&
+      this.stickyTarget !== "image" &&
+      (mode === "pool" || eligible)
+    ) {
       try {
         quarantineAccount(this.accountId, {
           projectId: observation.projectId,
@@ -406,17 +423,8 @@ export class PersistentCredentialSource implements CredentialSource {
         // Never crash the turn or lose account data on quarantine disk errors.
       }
     }
-    if (mode === "active-only") {
-      this.rolloverEligible = false;
-      return false;
-    }
-    if (mode === "sticky-failover") {
-      const eligible = isStickyRolloverFailure(failure) && this.stickyHops < resolveMaxStickyHops();
-      this.rolloverEligible = eligible;
-      return eligible;
-    }
-    if (failure.reason === "account_ineligible") return true;
-    return failure.status !== "auth_error";
+    if (mode === "sticky-failover") this.rolloverEligible = eligible;
+    return eligible;
   }
 
   async succeeded(): Promise<void> {

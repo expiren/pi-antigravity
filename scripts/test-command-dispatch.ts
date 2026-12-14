@@ -285,4 +285,77 @@ expect(
 	}),
 ).toContain("200 (120ms)");
 
+
+// Windowed 1 Accounts viewport & top routing picker with 300 accounts
+const manyRows = Array.from({ length: 300 }, (_, i) => ({
+	index: i + 1,
+	accountId: `acct-${i + 1}@example.com`,
+	shortLabel: `acct-${i + 1}`,
+	active: i === 0,
+	loading: false,
+}));
+
+const windowed = new AntigravityDashboardComponent(manyRows, 0, plainTheme, mockKb, () => {}, {
+	terminalRows: 24,
+});
+const firstPageLines = windowed.render(100);
+const firstPageText = firstPageLines.join("\n");
+expect(firstPageLines.length).toBeLessThanOrEqual(24);
+expect(firstPageText).toContain("m Routing");
+expect(firstPageText).toContain("Account 1/300");
+expect(firstPageText).toContain("more accounts below");
+expect(firstPageText).not.toContain("more account above");
+expect(firstPageText).not.toContain("more accounts above");
+
+// PageDown advances by the visible page size and shows both top/bottom indicators
+windowed.handleInput("\x1b[6~");
+const midPageLines = windowed.render(100);
+const midPageText = midPageLines.join("\n");
+expect(midPageLines.length).toBeLessThanOrEqual(24);
+expect(midPageText).toContain("m Routing");
+expect(midPageText).toContain("Account 4/300");
+expect(midPageText).toContain("above");
+expect(midPageText).toContain("below");
+
+// 'G' jumps to end; 'g' jumps back to start
+windowed.handleInput("G");
+const lastPageLines = windowed.render(100);
+const lastPageText = lastPageLines.join("\n");
+expect(lastPageLines.length).toBeLessThanOrEqual(24);
+expect(lastPageText).toContain("m Routing");
+expect(lastPageText).toContain("Account 300/300");
+expect(lastPageText).toContain("above");
+expect(lastPageText).not.toContain("below");
+
+windowed.handleInput("g");
+expect(windowed.render(100).join("\n")).toContain("Account 1/300");
+
+// Pressing 'm' renders the routing picker at the top (above account rows) and keeps footer visible
+windowed.handleInput("m");
+const pickerLines = windowed.render(100);
+const pickerText = pickerLines.join("\n");
+expect(pickerLines.length).toBeLessThanOrEqual(24);
+expect(pickerText).toContain("Configure routing");
+expect(pickerText).toContain("Enter Confirm");
+if (pickerText.includes("Account 1/300")) {
+	expect(pickerText.indexOf("Configure routing")).toBeLessThan(pickerText.indexOf("Account 1/300"));
+}
+windowed.handleInput("\x1b");
+expect(windowed.render(100).join("\n")).toContain("m Routing");
+
+// Fallback without explicit terminalRows or process.stdout.rows also bounds 300 accounts
+const origStdoutRows = process.stdout.rows;
+Object.defineProperty(process.stdout, "rows", { value: undefined, configurable: true });
+try {
+	const fallback = new AntigravityDashboardComponent(manyRows, 150, plainTheme, mockKb, () => {});
+	const fallbackLines = fallback.render(100);
+	const fallbackText = fallbackLines.join("\n");
+	expect(fallbackLines.length).toBeLessThanOrEqual(36);
+	expect(fallbackText).toContain("m Routing");
+	expect(fallbackText).toContain("Account 151/300");
+	expect(fallbackText).toContain("above");
+	expect(fallbackText).toContain("below");
+} finally {
+	Object.defineProperty(process.stdout, "rows", { value: origStdoutRows, configurable: true });
+}
 console.log("antigravity command dispatch & multi-tab TUI tests passed");

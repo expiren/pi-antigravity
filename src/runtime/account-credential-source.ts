@@ -104,7 +104,8 @@ export class AccountCredentialSource implements CredentialSource {
       (failure.status === "hard_quota" ||
         (failure.status === "auth_error" &&
           (failure.reason === "account_ineligible" ||
-            failure.reason === "authentication_required"))) &&
+            failure.reason === "authentication_required" ||
+            failure.reason === "authorization_denied"))) &&
       this.stickyHops < resolveMaxStickyHops();
     this.rolloverEligible = eligible;
     return eligible;

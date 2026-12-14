@@ -77,8 +77,9 @@ async function postJson(
   token: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
+  options?: { recordDiagnostics?: boolean },
 ): Promise<{ endpoint: string; status: number; data: unknown }> {
-  // One budget for the entire fallback chain, including response body reads.
+  const recordDiagnostics = options?.recordDiagnostics !== false;
   const timeout = AbortSignal.timeout(AUXILIARY_TIMEOUT_MS);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let lastErrorText = "";
@@ -90,8 +91,10 @@ async function postJson(
         body: JSON.stringify(body),
         signal: requestSignal,
       });
-      setLastEndpoint(endpoint);
-      setLastStatus(res.status);
+      if (recordDiagnostics) {
+        setLastEndpoint(endpoint);
+        setLastStatus(res.status);
+      }
       const text = await res.text();
       let data: unknown;
       try {
@@ -105,7 +108,9 @@ async function postJson(
           typeof errorBody?.error?.message === "string" ? errorBody.error.message : text;
         if (
           ![403, 404, 429, 500, 502, 503, 504].includes(res.status) ||
-          /SUBSCRIPTION_REQUIRED|#3501|(?:lack|missing).*license/i.test(lastErrorText)
+          /SUBSCRIPTION_REQUIRED|#3501|(?:lack|missing).*license|valid\s+license|request\s+a\s+license|\bno\b.*\blicense\b.*\bproduct/i.test(
+            lastErrorText,
+          )
         ) {
           throw new NonRetryableRpcError(
             `${path} failed (${String(res.status)}): ${lastErrorText.slice(0, 300)}`,
@@ -116,7 +121,7 @@ async function postJson(
       return { endpoint, status: res.status, data };
     } catch (error) {
       lastErrorText = safeError(error);
-      setLastError(lastErrorText);
+      if (recordDiagnostics) setLastError(lastErrorText);
       if (requestSignal.aborted || error instanceof NonRetryableRpcError) throw error;
     }
   }
@@ -245,11 +250,12 @@ async function fetchQuotaSummarySafe(
   try {
     return {
       ok: true,
-      result: await postJson("/v1internal:retrieveUserQuotaSummary", token, {}, signal),
+      result: await postJson("/v1internal:retrieveUserQuotaSummary", token, {}, signal, {
+        recordDiagnostics: false,
+      }),
     };
   } catch (error) {
     const msg = safeError(error);
-    setLastError(msg);
     return { ok: false, error: msg };
   }
 }
@@ -342,7 +348,11 @@ export async function fetchAccountUsage(
 }
 
 function quotaErrorNote(msg: string): string {
-  if (/SUBSCRIPTION_REQUIRED|#3501|(?:lack|missing).*license/i.test(msg)) {
+  if (
+    /SUBSCRIPTION_REQUIRED|#3501|(?:lack|missing).*license|valid\s+license|request\s+a\s+license|\bno\b.*\blicense\b.*\bproduct/i.test(
+      msg,
+    )
+  ) {
     return "Aggregate quota summary needs a paid subscription (free-tier can't use that endpoint). Per-model usage is still available via /antigravity models.";
   }
   return `Aggregate quota summary unavailable: ${msg.slice(0, 160)}`;
@@ -794,6 +804,7 @@ export function formatAccountsDashboard(
   rows: DashboardAccountRow[],
   options?: {
     selectedIndex?: number;
+    maxRows?: number;
     colorizer?: DashboardColorizer;
     routing?: ResolvedAccountRouting;
     now?: number;
@@ -807,9 +818,32 @@ export function formatAccountsDashboard(
     lines.push(formatAccountRoutingLine(options.routing, colorizer));
   }
 
-  for (let i = 0; i < rows.length; i++) {
+  const maxRows =
+    options?.maxRows !== undefined ? Math.max(1, Math.floor(options.maxRows)) : undefined;
+  const clampedIndex =
+    rows.length > 0 ? Math.max(0, Math.min(options?.selectedIndex ?? 0, rows.length - 1)) : 0;
+  let start = 0;
+  if (maxRows !== undefined && rows.length > maxRows) {
+    const half = Math.floor(maxRows / 2);
+    start = Math.max(0, Math.min(clampedIndex - half, rows.length - maxRows));
+  }
+  const visibleEnd = maxRows !== undefined ? Math.min(rows.length, start + maxRows) : rows.length;
+  const remainingBelow = rows.length - visibleEnd;
+  const isWindowed = maxRows !== undefined && rows.length > maxRows;
+
+  if (isWindowed) {
+    if (lines.length > 0) lines.push("");
+    lines.push(colorizer.dim(`Account ${clampedIndex + 1}/${rows.length}`));
+  }
+
+  if (start > 0) {
+    if (!isWindowed && lines.length > 0) lines.push("");
+    lines.push(colorizer.dim(`  ↑ ${start} more account${start === 1 ? "" : "s"} above`));
+  }
+
+  for (let i = start; i < visibleEnd; i++) {
     const row = rows[i];
-    const isSelected = options?.selectedIndex !== undefined && options.selectedIndex === i;
+    const isSelected = options?.selectedIndex !== undefined && clampedIndex === i;
     const [l1, l2] = renderAccountDashboardLines(row, {
       isSelected,
       colorizer,
@@ -819,6 +853,14 @@ export function formatAccountsDashboard(
     lines.push(l1);
     lines.push(l2);
   }
+
+  if (remainingBelow > 0) {
+    lines.push("");
+    lines.push(
+      colorizer.dim(`  ↓ ${remainingBelow} more account${remainingBelow === 1 ? "" : "s"} below`),
+    );
+  }
+
   return lines.join("\n");
 }
 

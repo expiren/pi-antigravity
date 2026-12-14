@@ -12,7 +12,7 @@ import {
   type AccountAccess,
 } from "../auth/index.js";
 import { loadAccountStore } from "../auth/accounts.js";
-import { getLastDiagnostics, runWithDiagnostics } from "../diagnostics/index.js";
+import { getLastDiagnostics, runWithDiagnostics, setLastError } from "../diagnostics/index.js";
 import { formatHealthSummary, healthSummary } from "../health/report.js";
 import {
   applyAntigravityCatalog,
@@ -128,12 +128,14 @@ export type DashboardActions = {
 export type DashboardComponentOptions = {
   initialTab?: DashboardTabId;
   showAllModels?: boolean;
+  terminalRows?: number;
   tools?: AntigravityToolState[];
   doctor?: DoctorSnapshot;
   actions?: DashboardActions;
 };
 
 const MAX_VISIBLE_MODEL_ROWS = 10;
+const DEFAULT_VISIBLE_ACCOUNT_ROWS = 7;
 
 function safeDashboardError(error: unknown): string {
   return redactSecrets(error instanceof Error ? error.message : String(error)).replace(
@@ -659,10 +661,12 @@ export class AntigravityDashboardComponent {
   private theme: ThemeLike;
   private keybindings: KeybindingsManager;
   private onDone: (result: DashboardResult) => void;
+  private readonly terminalRowsOption?: number;
+  private lastAccountsPageSize = DEFAULT_VISIBLE_ACCOUNT_ROWS;
   private cachedWidth?: number;
+  private cachedTermRows?: number;
   private cachedLines?: string[];
   private settled = false;
-
   constructor(
     rows: DashboardAccountRow[],
     initialIndex: number,
@@ -678,6 +682,7 @@ export class AntigravityDashboardComponent {
     this.tools = options?.tools ?? getAntigravityToolStates();
     this.doctorSnapshot = options?.doctor ?? buildDoctorSnapshot();
     this.actions = options?.actions ?? {};
+    this.terminalRowsOption = options?.terminalRows;
     this.theme = theme;
     this.keybindings = keybindings;
     this.onDone = onDone;
@@ -863,6 +868,37 @@ export class AntigravityDashboardComponent {
     if (this.keybindings.matches(data, "tui.select.down") || matchesKey(data, "j")) {
       this.confirmDeleteIndex = undefined;
       this.selectedIndex = (this.selectedIndex + 1) % this.rows.length;
+      this.invalidate();
+      return;
+    }
+
+    if (matchesKey(data, "pageup")) {
+      this.confirmDeleteIndex = undefined;
+      this.selectedIndex = Math.max(0, this.selectedIndex - this.lastAccountsPageSize);
+      this.invalidate();
+      return;
+    }
+
+    if (matchesKey(data, "pagedown")) {
+      this.confirmDeleteIndex = undefined;
+      this.selectedIndex = Math.min(
+        this.rows.length - 1,
+        this.selectedIndex + this.lastAccountsPageSize,
+      );
+      this.invalidate();
+      return;
+    }
+
+    if (matchesKey(data, "g") || matchesKey(data, "home")) {
+      this.confirmDeleteIndex = undefined;
+      this.selectedIndex = 0;
+      this.invalidate();
+      return;
+    }
+
+    if (matchesKey(data, "shift+g") || matchesKey(data, "end")) {
+      this.confirmDeleteIndex = undefined;
+      this.selectedIndex = this.rows.length - 1;
       this.invalidate();
       return;
     }
@@ -1187,7 +1223,7 @@ export class AntigravityDashboardComponent {
       }
       return th.fg(
         "dim",
-        "↑↓ Move · Enter Switch · m Routing · r Refresh · d Unlink · Tab/←→/1-4 Switch tab · Esc Quit",
+        "↑↓/PgUpDn Move · Enter Switch · m Routing · r Refresh · d Unlink · Tab/←→/1-4 Switch tab · Esc Quit",
       );
     }
     if (this.activeTab === "models") {
@@ -1205,8 +1241,14 @@ export class AntigravityDashboardComponent {
     return th.fg("dim", "r/Enter Refresh · Tab/←→/1-4 Switch tab · Esc Quit");
   }
 
+  private resolveTerminalRows(): number | undefined {
+    const raw = this.terminalRowsOption ?? process.stdout.rows;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : undefined;
+  }
+
   render(width: number): string[] {
-    if (this.cachedLines && this.cachedWidth === width) {
+    const currentTermRows = this.resolveTerminalRows();
+    if (this.cachedLines && this.cachedWidth === width && this.cachedTermRows === currentTermRows) {
       return this.cachedLines;
     }
 
@@ -1228,22 +1270,56 @@ export class AntigravityDashboardComponent {
     // Body per active tab
     let body: string;
     if (this.activeTab === "accounts") {
+      const pickerText = this.routingPicker ? this.renderRoutingPicker(colorizer) : "";
+      const pickerLineCount = pickerText ? pickerText.split("\n").length + 2 : 0;
+      const hasToastLine = this.confirmDeleteIndex === undefined && Boolean(this.statusToast);
+      const footerLineCount = 4 + (hasToastLine ? 1 : 0);
+      const routingHeaderLines = 2; // Routing line + blank separator
+      const windowChromeLines = this.rows.length > 1 ? 4 : 0; // Account X/Y + up/down + list padding
+      let maxRows = this.routingPicker ? 4 : DEFAULT_VISIBLE_ACCOUNT_ROWS;
+      let showAccountsList = true;
+      if (currentTermRows !== undefined) {
+        const overhead = 4 + footerLineCount + routingHeaderLines + pickerLineCount + windowChromeLines;
+        const available = currentTermRows - overhead;
+        if (this.routingPicker && available < 3) {
+          showAccountsList = false;
+          maxRows = 1;
+        } else {
+          maxRows = Math.max(1, Math.floor(Math.max(3, available) / 3));
+        }
+      }
+      this.lastAccountsPageSize = Math.max(1, maxRows);
+
       if (this.rows.length === 0) {
-        body = [
-          formatAccountRoutingLine(this.routingSnapshot, colorizer),
-          "",
-          colorizer.dim("No linked Antigravity accounts. Run /login antigravity first."),
-        ].join("\n");
+        const routingLine = formatAccountRoutingLine(this.routingSnapshot, colorizer);
+        body = pickerText
+          ? `${routingLine}\n\n${pickerText}`
+          : [
+              routingLine,
+              "",
+              colorizer.dim("No linked Antigravity accounts. Run /login antigravity first."),
+            ].join("\n");
+      } else if (pickerText) {
+        const routingLine = formatAccountRoutingLine(this.routingSnapshot, colorizer);
+        if (showAccountsList) {
+          const listBody = formatAccountsDashboard(this.rows, {
+            selectedIndex: this.selectedIndex,
+            maxRows,
+            colorizer,
+            now: Date.now(),
+          });
+          body = `${routingLine}\n\n${pickerText}\n\n${listBody}`;
+        } else {
+          body = `${routingLine}\n\n${pickerText}`;
+        }
       } else {
         body = formatAccountsDashboard(this.rows, {
           selectedIndex: this.selectedIndex,
+          maxRows,
           colorizer,
           routing: this.routingSnapshot,
           now: Date.now(),
         });
-      }
-      if (this.routingPicker) {
-        body = `${body}\n\n${this.renderRoutingPicker(colorizer)}`;
       }
     } else if (this.activeTab === "models") {
       body = formatModelsTab(this.getActiveAccountRow(), {
@@ -1298,12 +1374,14 @@ export class AntigravityDashboardComponent {
     lines.push("");
 
     this.cachedWidth = width;
+    this.cachedTermRows = currentTermRows;
     this.cachedLines = lines;
     return lines;
   }
 
   invalidate(): void {
     this.cachedWidth = undefined;
+    this.cachedTermRows = undefined;
     this.cachedLines = undefined;
   }
 }
@@ -1405,6 +1483,7 @@ async function runInteractiveDashboard(
             try {
               const account = access.find((a) => a.accountId === row.accountId);
               if (!account?.apiKey) throw new Error(account?.error || "No credentials");
+              const priorError = account.active ? getLastDiagnostics().error : undefined;
               const usage = await runWithDiagnostics(
                 () =>
                   fetchAccountUsage(account.apiKey, {
@@ -1413,6 +1492,9 @@ async function runInteractiveDashboard(
                   }),
                 { commit: account.active },
               );
+              if (account.active && priorError && !getLastDiagnostics().error) {
+                setLastError(priorError);
+              }
               publish(account.accountId, usage);
               loadedAccounts.add(account.accountId);
               loadedModels.add(account.accountId);
@@ -1454,6 +1536,7 @@ async function runInteractiveDashboard(
       if (!account?.apiKey) throw new Error(account?.error || "No credentials");
       // Listing and Pi registry refresh share one catalog probe. Publish each
       // endpoint immediately instead of waiting for slow sandbox responses.
+      const priorError = getLastDiagnostics().error;
       const usagePromise = runWithDiagnostics(
         () =>
           fetchAccountModelsUsage(account.apiKey, {
@@ -1468,6 +1551,9 @@ async function runInteractiveDashboard(
       ]);
       if (closed) return;
       publish(account.accountId, usage, true);
+      if (priorError && !getLastDiagnostics().error) {
+        setLastError(priorError);
+      }
       loadedModels.add(account.accountId);
       component?.updateDoctor(buildDoctorSnapshot(options?.pi));
       component?.setStatus(
@@ -1736,9 +1822,13 @@ async function runHeadlessDashboard(
         return;
       }
       try {
+        const priorError = account.active ? getLastDiagnostics().error : undefined;
         const usage = await runWithDiagnostics(() => fetchAccountUsage(account.apiKey), {
           commit: account.active,
         });
+        if (account.active && priorError && !getLastDiagnostics().error) {
+          setLastError(priorError);
+        }
         rows[index].loading = false;
         rows[index].usage = usage;
       } catch (error) {

@@ -50,7 +50,7 @@ import {
 	GeminiRole,
 	StopReason,
 } from "../types/enums.js";
-import { isIneligibleAccountFailure } from "../health/classification.js";
+import { isIneligibleAccountFailure, isTransientLicenseError } from "../health/classification.js";
 import {
 	getCurrentAntigravityRouting,
 	getMaxOutputTokens,
@@ -1318,6 +1318,9 @@ export function friendlyAntigravityError(status: number | undefined, text: strin
 		if (isIneligibleAccountFailure(status, text)) {
 			return "Account is not eligible for Gemini Code Assist and was quarantined. Next: switch or add another eligible account.";
 		}
+		if (isTransientLicenseError(status, text)) {
+			return "Antigravity returned a temporary license check error. Next: retry the request.";
+		}
 		if (/permission|forbidden|access/i.test(msg)) {
 			return "Antigravity access was denied for this account or project. Next: try another model, re-login, or use an account with access.";
 		}
@@ -1924,6 +1927,7 @@ export function streamAntigravity(
 			while (true) {
 				if (opts.signal?.aborted) throw new Error("Request was aborted");
 				response = undefined;
+				let sameAccountLicenseRetries = 0;
 				try {
 					for (let candIdx = 0; candIdx < runtimeCandidates.length; candIdx++) {
 						runtimeModel = runtimeCandidates[candIdx]!;
@@ -1989,6 +1993,17 @@ export function streamAntigravity(
 						}
 
 						if (response?.ok) break;
+						if (
+							response?.status === 403 &&
+							isTransientLicenseError(response.status, lastText) &&
+							sameAccountLicenseRetries < 2
+						) {
+							const backoffMs = sameAccountLicenseRetries === 0 ? 1_000 : 2_000;
+							sameAccountLicenseRetries++;
+							await _rotationSleep(backoffMs, opts.signal);
+							candIdx--;
+							continue;
+						}
 						if (response?.status === 404) {
 							if (candIdx + 1 < runtimeCandidates.length) {
 								continue;
@@ -2050,13 +2065,17 @@ export function streamAntigravity(
 								// ignore dump failures
 							}
 						}
+						const effectiveRoutingMode =
+							typeof credentialSource?.selectedAccountId === "function"
+								? resolveAccountRoutingMode(credentialSource.selectedAccountId())
+								: resolveAccountRoutingMode();
 						const friendly = friendlyAntigravityError(response?.status, lastText);
 						if (
 							response?.status === 429 ||
 							(response?.status === 403 && isIneligibleAccountFailure(response.status, lastText)) ||
-							(response?.status === 401 &&
+							((response?.status === 401 || response?.status === 403) &&
 								typeof credentialSource?.failed === "function" &&
-								resolveAccountRoutingMode() === "sticky-failover")
+								effectiveRoutingMode === "sticky-failover")
 						) {
 							throw new RecoverableStreamError(friendly);
 						}
@@ -2094,6 +2113,7 @@ export function streamAntigravity(
 							: rawError;
 					let retryAccount = true;
 					if (
+						!opts.signal?.aborted &&
 						response &&
 						!response.ok &&
 						([401, 403, 404, 429].includes(response.status) || response.status >= 500)

@@ -14,6 +14,7 @@ import {
   removeAccount,
   rolloverActiveAccount,
 } from "../src/auth/accounts.js";
+import { loadQuarantineStore } from "../src/auth/quarantine.js";
 import {
   _setOAuthFetch,
   _setOAuthRetrySleep,
@@ -21,6 +22,12 @@ import {
   OAuthRefreshError,
   refreshAntigravityToken,
 } from "../src/auth/oauth.js";
+import {
+  getLastDiagnostics,
+  resetDiagnosticsForTests,
+  runWithDiagnostics,
+  setLastError,
+} from "../src/diagnostics/index.js";
 import {
   _setAgyTransport,
   AGY_CLI_CHANGE_LIST,
@@ -35,6 +42,11 @@ import {
   stableProjectId,
   streamGenerateContent,
 } from "../src/client/index.js";
+import {
+  classifyHealthFailure,
+  isIneligibleAccountFailure,
+  isTransientLicenseError,
+} from "../src/health/classification.js";
 import { healthScope } from "../src/health/scope.js";
 import { HealthPoolError } from "../src/health/selection.js";
 import { HealthStore } from "../src/health/store.js";
@@ -51,7 +63,12 @@ import {
 } from "../src/runtime/index.js";
 import { loadAntigravitySettings } from "../src/settings.js";
 import { _setImageRetryDelayMs } from "../src/tools/index.js";
-import { buildRequest, streamAntigravity } from "../src/stream/stream.js";
+import {
+  _rotationSleep,
+  _setRotationSleep,
+  buildRequest,
+  streamAntigravity,
+} from "../src/stream/stream.js";
 import {
   AntigravityDashboardComponent,
   buildDoctorSnapshot,
@@ -2281,5 +2298,280 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     expect(afterRemove.imageActiveAccountId).toBeUndefined();
     const sameSnap = buildDoctorSnapshot();
     expect(sameSnap.imageAccountLabel).toBe("a***e@example.com (same as active)");
+  }, 15_000);
+
+  it("treats 403 license error as transient (5m authorization_denied, never account_ineligible or quarantined), retries same account first, rolls over on exhaustion in sticky-failover (not active-only), and keeps retrieveUserQuotaSummary 403 out of Doctor Last error", async () => {
+    const now = Date.UTC(2026, 9, 24, 12);
+    const licenseBody = JSON.stringify({
+      error: {
+        code: 403,
+        message:
+          "You do not have a valid license of this product. Please contact your administrator to request a license.",
+        status: "PERMISSION_DENIED",
+      },
+    });
+    expect(isTransientLicenseError(403, licenseBody)).toBe(true);
+    expect(isIneligibleAccountFailure(403, licenseBody)).toBe(false);
+    expect(
+      isIneligibleAccountFailure(403, "This account is not eligible for Gemini Code Assist."),
+    ).toBe(true);
+
+    const classified = classifyHealthFailure({ status: 403, body: licenseBody, now });
+    expect(classified.status).toBe("auth_error");
+    expect(classified.reason).toBe("authorization_denied");
+    expect(classified.cooldownUntil).toBe(now + 300_000);
+
+    const origFetch = globalThis.fetch;
+    const origSleep = _rotationSleep;
+    const sleepDelays: number[] = [];
+    const attemptedTokens: string[] = [];
+    const sseOk = () =>
+      new Response(
+        `data: ${JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] } })}\n\ndata: [DONE]\n\n`,
+        { status: 200 },
+      );
+
+    _setRotationSleep(async (ms, signal) => {
+      if (signal?.aborted) throw new Error("aborted");
+      sleepDelays.push(ms);
+    });
+
+    try {
+      // 0. Transient 403 license flake recovers on the SAME account on retry without switching or recording a failure.
+      const dir0 = seedAccountsStore(
+        [
+          { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+          { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+        ],
+        "alice@example.com",
+      );
+      setGlobalAccountRouting("sticky-failover");
+      let tokACalls = 0;
+      attemptedTokens.length = 0;
+      sleepDelays.length = 0;
+      globalThis.fetch = async (_input, init) => {
+        const auth = new Headers(init?.headers).get("authorization") ?? "";
+        const tok = auth.replace(/^Bearer\s+/i, "");
+        attemptedTokens.push(tok);
+        if (tok === "tok-a" && tokACalls++ === 0) {
+          return new Response(licenseBody, { status: 403 });
+        }
+        return sseOk();
+      };
+      const store0 = new HealthStore(join(dir0, "antigravity-account-health.json"), { now: () => now });
+      const src0 = new PersistentCredentialSource("gemini-4-hydrogen-low", store0, () => now);
+      const s0 = streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src0 },
+      );
+      const ev0 = [];
+      for await (const e of s0) ev0.push(e);
+      expect(attemptedTokens).toEqual(["tok-a", "tok-a"]);
+      expect(sleepDelays).toEqual([1_000]);
+      expect(ev0.at(-1)?.type).toBe("done");
+      expect(loadAccountStore().activeAccountId).toBe("alice@example.com");
+      expect(loadQuarantineStore().accounts["alice@example.com"]).toBeUndefined();
+      const aliceScope0 = healthScope("alice@example.com", "proj-a", "gemini-4-hydrogen-low");
+      const aliceRec0 = Object.values(store0.snapshot().records).find(
+        (r) => r.accountHash === aliceScope0.accountHash && r.model === "gemini-4-hydrogen-low",
+      );
+      expect(aliceRec0?.status).toBe("unknown");
+      expect(aliceRec0?.cooldownUntil).toBe(0);
+      expect(aliceRec0?.lastSuccessAt).toBe(now);
+
+      // 1. Exhausted same-account retries roll over alice -> bob in sticky-failover with 5m authorization_denied and NEVER quarantine alice.
+      const dir1 = seedAccountsStore(
+        [
+          { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+          { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+        ],
+        "alice@example.com",
+      );
+      setGlobalAccountRouting("sticky-failover");
+      attemptedTokens.length = 0;
+      sleepDelays.length = 0;
+      globalThis.fetch = async (_input, init) => {
+        const auth = new Headers(init?.headers).get("authorization") ?? "";
+        const tok = auth.replace(/^Bearer\s+/i, "");
+        attemptedTokens.push(tok);
+        if (tok === "tok-a") return new Response(licenseBody, { status: 403 });
+        return sseOk();
+      };
+      const store1 = new HealthStore(join(dir1, "antigravity-account-health.json"), { now: () => now });
+      const src1 = new PersistentCredentialSource("gemini-4-hydrogen-low", store1, () => now);
+      const s1 = streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src1 },
+      );
+      const ev1 = [];
+      for await (const e of s1) ev1.push(e);
+      expect(attemptedTokens).toEqual(["tok-a", "tok-a", "tok-a", "tok-b"]);
+      expect(sleepDelays).toEqual([1_000, 2_000]);
+      expect(ev1.at(-1)?.type).toBe("done");
+      expect(loadAccountStore().activeAccountId).toBe("bob@example.com");
+      expect(loadAccountStore().accounts["alice@example.com"]).toBeDefined();
+      expect(loadQuarantineStore().accounts["alice@example.com"]).toBeUndefined();
+      const aliceScope = healthScope("alice@example.com", "proj-a", "gemini-4-hydrogen-low");
+      const aliceRec = Object.values(store1.snapshot().records).find(
+        (r) => r.accountHash === aliceScope.accountHash && r.model === "gemini-4-hydrogen-low",
+      );
+      expect(aliceRec?.status).toBe("auth_error");
+      expect(aliceRec?.reason).toBe("authorization_denied");
+      expect(aliceRec?.cooldownUntil).toBe(now + 300_000);
+
+      // 2. Generic 403 (authorization_denied) also rolls over in sticky-failover without quarantine.
+      const dir2 = seedAccountsStore(
+        [
+          { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+          { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+        ],
+        "alice@example.com",
+      );
+      setGlobalAccountRouting("sticky-failover");
+      attemptedTokens.length = 0;
+      globalThis.fetch = async (_input, init) => {
+        const auth = new Headers(init?.headers).get("authorization") ?? "";
+        const tok = auth.replace(/^Bearer\s+/i, "");
+        attemptedTokens.push(tok);
+        if (tok === "tok-a") return new Response("Permission denied", { status: 403 });
+        return sseOk();
+      };
+      const store2 = new HealthStore(join(dir2, "antigravity-account-health.json"), { now: () => now });
+      const src2 = new PersistentCredentialSource("gemini-4-hydrogen-low", store2, () => now);
+      const s2 = streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src2 },
+      );
+      const ev2 = [];
+      for await (const e of s2) ev2.push(e);
+      expect(attemptedTokens).toContain("tok-a");
+      expect(attemptedTokens.at(-1)).toBe("tok-b");
+      expect(ev2.at(-1)?.type).toBe("done");
+      expect(loadAccountStore().activeAccountId).toBe("bob@example.com");
+      expect(loadQuarantineStore().accounts["alice@example.com"]).toBeUndefined();
+
+      // 3. active-only retries same account first, never rolls over to bob or quarantines alice.
+      const dir3 = seedAccountsStore(
+        [
+          { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+          { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+        ],
+        "alice@example.com",
+      );
+      setGlobalAccountRouting("active-only");
+      globalThis.fetch = async (_input, init) => {
+        const auth = new Headers(init?.headers).get("authorization") ?? "";
+        const tok = auth.replace(/^Bearer\s+/i, "");
+        attemptedTokens.push(tok);
+        if (tok === "tok-a") return new Response(licenseBody, { status: 403 });
+        return sseOk();
+      };
+      attemptedTokens.length = 0;
+      sleepDelays.length = 0;
+      const store3 = new HealthStore(join(dir3, "antigravity-account-health.json"), { now: () => now });
+      const src3 = new PersistentCredentialSource("gemini-4-hydrogen-low", store3, () => now);
+      const s3 = streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src3 },
+      );
+      const ev3 = [];
+      for await (const e of s3) ev3.push(e);
+      expect(attemptedTokens).toEqual(["tok-a", "tok-a", "tok-a"]);
+      expect(sleepDelays).toEqual([1_000, 2_000]);
+      expect(ev3.at(-1)?.type).toBe("error");
+      expect(loadAccountStore().activeAccountId).toBe("alice@example.com");
+      expect(loadQuarantineStore().accounts["alice@example.com"]).toBeUndefined();
+
+      // 3b. sticky-failover respects maxStickyHops on exhausted 403 license failures (A -> B stops, never wakes C).
+      const prevHops = process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
+      try {
+        const dirHops = seedAccountsStore(
+          [
+            { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+            { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+            { id: "carol@example.com", access: "tok-c", refresh: "ref-c", projectId: "proj-c" },
+          ],
+          "alice@example.com",
+        );
+        process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "1";
+        setGlobalAccountRouting("sticky-failover");
+        attemptedTokens.length = 0;
+        globalThis.fetch = async (_input, init) => {
+          const auth = new Headers(init?.headers).get("authorization") ?? "";
+          const tok = auth.replace(/^Bearer\s+/i, "");
+          attemptedTokens.push(tok);
+          return new Response(licenseBody, { status: 403 });
+        };
+        const storeHops = new HealthStore(join(dirHops, "antigravity-account-health.json"), {
+          now: () => now,
+        });
+        const srcHops = new PersistentCredentialSource("gemini-4-hydrogen-low", storeHops, () => now);
+        const sHops = streamAntigravity(
+          testModel,
+          { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+          { credentialSource: srcHops },
+        );
+        const evHops = [];
+        for await (const e of sHops) evHops.push(e);
+        expect(attemptedTokens).toEqual(["tok-a", "tok-a", "tok-a", "tok-b", "tok-b", "tok-b"]);
+        expect(evHops.at(-1)?.type).toBe("error");
+        expect(loadAccountStore().activeAccountId).toBe("bob@example.com");
+        expect(loadQuarantineStore().accounts["alice@example.com"]).toBeUndefined();
+        expect(loadQuarantineStore().accounts["bob@example.com"]).toBeUndefined();
+      } finally {
+        if (prevHops === undefined) delete process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
+        else process.env.ANTIGRAVITY_MAX_STICKY_HOPS = prevHops;
+      }
+
+      // 4. Optional retrieveUserQuotaSummary 403 captures quotaSummaryError without clobbering Doctor Last error.
+      resetDiagnosticsForTests();
+      setLastError("stream failed earlier (429)");
+      globalThis.fetch = async (input) => {
+        const url = String(input);
+        if (url.endsWith(":retrieveUserQuotaSummary")) {
+          return new Response(licenseBody, { status: 403 });
+        }
+        if (url.endsWith(":loadCodeAssist")) {
+          return Response.json({ paidTier: { id: "workspace", name: "Workspace" } });
+        }
+        if (url.endsWith(":fetchAvailableModels")) {
+          return Response.json({
+            models: {
+              "gemini-4-hydrogen-low": {
+                displayName: "Gemini 4 Hydrogen",
+                quotaInfo: { remainingFraction: 0.9 },
+              },
+            },
+          });
+        }
+        throw new Error(`Unexpected url: ${url}`);
+      };
+      const usage = await fetchAccountUsage(
+        JSON.stringify({ token: "tok-a", projectId: "proj-a" }),
+      );
+      expect(usage.quotaSummaryError).toContain("valid license");
+      expect(getLastDiagnostics().error).toBe("stream failed earlier (429)");
+      expect(formatDoctorTab(buildDoctorSnapshot())).toContain("stream failed earlier (429)");
+      expect(formatDoctorTab(buildDoctorSnapshot())).not.toContain("retrieveUserQuotaSummary");
+
+      // Also when run inside runWithDiagnostics({ commit: true }) with no prior error: stays clean.
+      resetDiagnosticsForTests();
+      await runWithDiagnostics(
+        () => fetchAccountUsage(JSON.stringify({ token: "tok-a", projectId: "proj-a" })),
+        { commit: true },
+      );
+      expect(getLastDiagnostics().error).toBeUndefined();
+      expect(formatDoctorTab(buildDoctorSnapshot()).replace(/\s+/g, " ")).toContain(
+        "Last error none",
+      );
+    } finally {
+      _setRotationSleep(origSleep);
+      globalThis.fetch = origFetch;
+      resetDiagnosticsForTests();
+    }
   }, 15_000);
 });

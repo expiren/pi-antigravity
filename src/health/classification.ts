@@ -149,6 +149,22 @@ export function isIneligibleAccountFailure(status: number | undefined, body?: st
   );
 }
 
+export function isTransientLicenseError(status: number | undefined, body?: string): boolean {
+  if (status !== 403 || !body) return false;
+  const bounded = body.slice(0, 256 * 1024);
+  const message = extractFailureMessage(bounded);
+  const normalizedMessage = message.replace(/\s+/g, " ");
+  const normalizedBody = bounded.replace(/(?:\\[ntr]|\s)+/g, " ");
+  return (
+    /valid\s+license/i.test(normalizedMessage) ||
+    /valid\s+license/i.test(normalizedBody) ||
+    /request\s+a\s+license/i.test(normalizedMessage) ||
+    /request\s+a\s+license/i.test(normalizedBody) ||
+    /\bno\b.*\blicense\b.*\bproduct/i.test(normalizedMessage) ||
+    /\bno\b.*\blicense\b.*\bproduct/i.test(normalizedBody)
+  );
+}
+
 
 export function classifyHealthFailure(input: {
   status?: number;

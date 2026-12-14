@@ -56,6 +56,7 @@ export interface CredentialSource {
   forRequest?(runtimeModel: string): CredentialSource;
   prepare?(runtimeModel: string, projectId: string): Promise<AntigravityApiKey>;
   identity?(): string | undefined;
+  selectedAccountId?(): string | undefined;
   failed?(observation: CredentialFailure): Promise<boolean>;
   succeeded?(): Promise<void>;
   release?(): Promise<void>;
