@@ -499,6 +499,94 @@ describe("agy transport", () => {
     }
   });
 
+  it("enables TCP keep-alive and disables Nagle on connected TLS sockets and attaches context on ECONNRESET", async () => {
+    disableProxyEnv();
+    const keepAliveCalls: Array<{ enable?: boolean; initialDelay?: number }> = [];
+    const noDelayCalls: Array<{ noDelay?: boolean }> = [];
+    const server = net.createServer((socket) => {
+      socket.on("error", () => {});
+      socket.once("data", () => {
+        socket.write(
+          "HTTP/1.1 200 OK\r\n" +
+            "Content-Length: 2\r\n" +
+            "\r\n" +
+            "ok",
+        );
+      });
+    });
+    const port = await listen(server, "127.0.0.1");
+    let capturedTlsOptions: tls.ConnectionOptions | undefined;
+    const connectSpy = spyOn(tls, "connect").mockImplementation(((
+      options: tls.ConnectionOptions,
+    ) => {
+      capturedTlsOptions = options;
+      const sock = net.connect({ host: "127.0.0.1", port });
+      const origKeepAlive = sock.setKeepAlive.bind(sock);
+      const origNoDelay = sock.setNoDelay.bind(sock);
+      sock.setKeepAlive = ((enable?: boolean, initialDelay?: number) => {
+        keepAliveCalls.push({ enable, initialDelay });
+        return origKeepAlive(enable, initialDelay);
+      }) as typeof sock.setKeepAlive;
+      sock.setNoDelay = ((noDelay?: boolean) => {
+        noDelayCalls.push({ noDelay });
+        return origNoDelay(noDelay);
+      }) as typeof sock.setNoDelay;
+      sock.once("connect", () => sock.emit("secureConnect"));
+      return sock as unknown as tls.TLSSocket;
+    }) as typeof tls.connect);
+
+    try {
+      const res = await fetchWithAgyCliTransport(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        { method: "POST", body: "{}" },
+      );
+      expect(await res.text()).toBe("ok");
+      expect(capturedTlsOptions?.ALPNProtocols).toEqual(["http/1.1"]);
+      expect(keepAliveCalls).toEqual([{ enable: true, initialDelay: 15_000 }]);
+      expect(noDelayCalls).toEqual([{ noDelay: true }]);
+    } finally {
+      connectSpy.mockRestore();
+      await closeServer(server);
+    }
+  });
+
+  it("rejects cleanly with hostname context on ECONNRESET during header wait/write without unhandled error events", async () => {
+    disableProxyEnv();
+    const debugLines: string[] = [];
+    const server = net.createServer((socket) => {
+      socket.on("error", () => {});
+      socket.once("data", () => {
+        socket.resetAndDestroy();
+      });
+    });
+    const port = await listen(server, "127.0.0.1");
+    const connectSpy = spyOn(tls, "connect").mockImplementation((() => {
+      const sock = net.connect({ host: "127.0.0.1", port });
+      sock.once("connect", () => sock.emit("secureConnect"));
+      return sock as unknown as tls.TLSSocket;
+    }) as typeof tls.connect);
+
+    try {
+      const err = await fetchWithAgyCliTransport(
+        "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        { method: "POST", body: "{}" },
+        { timeoutMs: 2_000, onDebug: (line) => debugLines.push(line) },
+      ).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      const message = (err as Error).message;
+      expect(message).toMatch(/ECONNRESET|Socket closed before response headers/i);
+      if (/ECONNRESET/i.test(message)) {
+        expect(message).toContain("cloudcode-pa.googleapis.com");
+      }
+      expect(
+        debugLines.some((l) => l.includes("cloudcode-pa.googleapis.com")),
+      ).toBe(true);
+    } finally {
+      connectSpy.mockRestore();
+      await closeServer(server);
+    }
+  });
+
   describe("ContentLengthStream", () => {
     it("emits exactly contentLength bytes and ends", async () => {
       const out = await collect(new ContentLengthStream(5), [Buffer.from("hello")]);

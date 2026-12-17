@@ -2681,4 +2681,221 @@ describe("accountRouting modes and sticky-failover rollover", () => {
       resetDiagnosticsForTests();
     }
   }, 15_000);
+  it("streamAntigravity fails over across endpoints on ECONNRESET, retries same account on pre-output resets, never duplicates after output, and stops immediately on abort", async () => {
+    const now = Date.UTC(2026, 9, 25, 10);
+    const origFetch = globalThis.fetch;
+    const origSleep = _rotationSleep;
+    const prevBaseUrl = process.env.ANTIGRAVITY_BASE_URL;
+    delete process.env.ANTIGRAVITY_BASE_URL;
+
+    const sseChunk = (text: string, finishReason?: string) =>
+      `data: ${JSON.stringify({
+        response: {
+          candidates: [
+            {
+              content: { parts: [{ text }] },
+              ...(finishReason ? { finishReason } : {}),
+            },
+          ],
+        },
+      })}\n\n`;
+    const sseOk = (text = "ok") => new Response(`${sseChunk(text, "STOP")}data: [DONE]\n\n`, { status: 200 });
+    const econnresetError = () => {
+      const err = new Error("read ECONNRESET");
+      (err as NodeJS.ErrnoException).code = "ECONNRESET";
+      return err;
+    };
+
+    const sleepDelays: number[] = [];
+    _setRotationSleep(async (ms, signal) => {
+      if (signal?.aborted) throw new Error("Request was aborted");
+      sleepDelays.push(ms);
+    });
+
+    try {
+      // 1. ECONNRESET on endpoint #1 (daily-cloudcode-pa) fails over immediately to endpoint #2 (daily-cloudcode-pa.sandbox) on same account.
+      const dir1 = seedAccountsStore(
+        [
+          { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+          { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+        ],
+        "alice@example.com",
+      );
+      delete process.env.ANTIGRAVITY_BASE_URL;
+      setGlobalAccountRouting("sticky-failover");
+      const calls1: Array<{ url: string; token: string }> = [];
+      sleepDelays.length = 0;
+      globalThis.fetch = async (input, init) => {
+        const url = String(input);
+        const token = (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+        calls1.push({ url, token });
+        if (url.startsWith("https://daily-cloudcode-pa.googleapis.com")) {
+          throw econnresetError();
+        }
+        return sseOk("from-sandbox");
+      };
+      const store1 = new HealthStore(join(dir1, "antigravity-account-health.json"), { now: () => now });
+      const src1 = new PersistentCredentialSource("gemini-4-hydrogen-low", store1, () => now);
+      const ev1 = [];
+      for await (const e of streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src1 },
+      )) {
+        ev1.push(e);
+      }
+      expect(ev1.at(-1)?.type).toBe("done");
+      expect(calls1.map((c) => new URL(c.url).hostname)).toEqual([
+        "daily-cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.sandbox.googleapis.com",
+      ]);
+      expect(calls1.every((c) => c.token === "tok-a")).toBe(true);
+      expect(sleepDelays).toEqual([]);
+      expect(loadAccountStore().activeAccountId).toBe("alice@example.com");
+      const aliceScope1 = healthScope("alice@example.com", "proj-a", "gemini-4-hydrogen-low");
+      const rec1 = Object.values(store1.snapshot().records).find(
+        (r) => r.accountHash === aliceScope1.accountHash && r.model === "gemini-4-hydrogen-low",
+      );
+      expect(rec1?.cooldownUntil ?? 0).toBe(0);
+
+      // 2. ECONNRESET across all endpoints on pass 1 retries with backoff on same account and succeeds on pass 2 (zero switch, zero cooldown).
+      const dir2 = seedAccountsStore(
+        [
+          { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+          { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+        ],
+        "alice@example.com",
+      );
+      delete process.env.ANTIGRAVITY_BASE_URL;
+      setGlobalAccountRouting("sticky-failover");
+      const calls2: Array<{ host: string; token: string }> = [];
+      sleepDelays.length = 0;
+      let passAttempt = 0;
+      globalThis.fetch = async (input, init) => {
+        const host = new URL(String(input)).hostname;
+        const token = (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+        calls2.push({ host, token });
+        passAttempt++;
+        if (passAttempt <= 3) {
+          throw econnresetError();
+        }
+        return sseOk("pass-2-ok");
+      };
+      const store2 = new HealthStore(join(dir2, "antigravity-account-health.json"), { now: () => now });
+      const src2 = new PersistentCredentialSource("gemini-4-hydrogen-low", store2, () => now);
+      const ev2 = [];
+      for await (const e of streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src2 },
+      )) {
+        ev2.push(e);
+      }
+      expect(ev2.at(-1)?.type).toBe("done");
+      expect(calls2.length).toBe(4);
+      expect(calls2.every((c) => c.token === "tok-a")).toBe(true);
+      expect(sleepDelays.length).toBe(1);
+      expect(sleepDelays[0]).toBeGreaterThanOrEqual(500);
+      expect(sleepDelays[0]).toBeLessThanOrEqual(625);
+      expect(loadAccountStore().activeAccountId).toBe("alice@example.com");
+      const rec2 = Object.values(store2.snapshot().records).find(
+        (r) => r.accountHash === healthScope("alice@example.com", "proj-a", "gemini-4-hydrogen-low").accountHash,
+      );
+      expect(rec2?.cooldownUntil ?? 0).toBe(0);
+
+      // 2b. Pre-output mid-stream ECONNRESET retries same account without duplicate start/text events.
+      let preOutCalls = 0;
+      sleepDelays.length = 0;
+      globalThis.fetch = async () => {
+        preOutCalls++;
+        if (preOutCalls === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.error(econnresetError());
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return sseOk("recovered-pre-output");
+      };
+      const srcPre = new PersistentCredentialSource("gemini-4-hydrogen-low", store2, () => now);
+      const evPre = [];
+      for await (const e of streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: srcPre },
+      )) {
+        evPre.push(e);
+      }
+      expect(preOutCalls).toBe(2);
+      expect(evPre.at(-1)?.type).toBe("done");
+      expect(evPre.filter((e) => e.type === "text_start").length).toBe(1);
+
+      // 3. ECONNRESET AFTER output has started does NOT retry or duplicate output.
+      let postOutCalls = 0;
+      sleepDelays.length = 0;
+      globalThis.fetch = async () => {
+        postOutCalls++;
+        const encoder = new TextEncoder();
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encoder.encode(sseChunk("partial")));
+              await new Promise((resolve) => setTimeout(resolve, 10));
+              controller.error(econnresetError());
+            },
+          }),
+          { status: 200 },
+        );
+      };
+      const src3 = new PersistentCredentialSource("gemini-4-hydrogen-low", store2, () => now);
+      const ev3 = [];
+      for await (const e of streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src3 },
+      )) {
+        ev3.push(e);
+      }
+      expect(postOutCalls).toBe(1);
+      expect(sleepDelays).toEqual([]);
+      expect(ev3.filter((e) => e.type === "text_delta").length).toBe(1);
+      expect(ev3.at(-1)?.type).toBe("error");
+
+      // 4. Aborting opts.signal during socket-retry backoff stops immediately with zero extra fetches.
+      const ac = new AbortController();
+      let abortCalls = 0;
+      _setRotationSleep(async (_ms, signal) => {
+        ac.abort();
+        if (signal?.aborted) throw new Error("Request was aborted");
+      });
+      globalThis.fetch = async () => {
+        abortCalls++;
+        throw econnresetError();
+      };
+      const src4 = new PersistentCredentialSource("gemini-4-hydrogen-low", store2, () => now);
+      const ev4 = [];
+      for await (const e of streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src4, signal: ac.signal },
+      )) {
+        ev4.push(e);
+      }
+      // Only pass 1 endpoints (3), zero pass-2 fetches after abort during backoff.
+      expect(abortCalls).toBe(3);
+      expect(ev4.at(-1)?.type).toBe("error");
+      if (ev4.at(-1)?.type === "error") {
+        expect(ev4.at(-1)?.reason).toBe("aborted");
+      }
+    } finally {
+      _setRotationSleep(origSleep);
+      globalThis.fetch = origFetch;
+      if (prevBaseUrl === undefined) delete process.env.ANTIGRAVITY_BASE_URL;
+      else process.env.ANTIGRAVITY_BASE_URL = prevBaseUrl;
+      resetDiagnosticsForTests();
+    }
+  }, 15_000);
 });

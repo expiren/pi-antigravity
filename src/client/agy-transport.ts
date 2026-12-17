@@ -65,6 +65,27 @@ type ParsedResponseHead = {
   contentLength?: number;
 };
 
+const TCP_KEEP_ALIVE_DELAY_MS = 15_000;
+
+function configureConnectedSocket(socket: net.Socket): void {
+  // Keep-alive + no-delay prevent silent NAT/ISP drops during long prefill/thinking waits.
+  socket.setKeepAlive(true, TCP_KEEP_ALIVE_DELAY_MS);
+  socket.setNoDelay(true);
+}
+
+function socketErrorWithContext(error: unknown, hostname: string, phase: string): Error {
+  const err = error instanceof Error ? error : new Error(String(error));
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === "ECONNRESET" || /ECONNRESET/i.test(err.message)) {
+    if (!err.message.includes(hostname)) {
+      const wrapped = new Error(`${err.message} (${hostname} during ${phase})`, { cause: err });
+      if (code) (wrapped as NodeJS.ErrnoException).code = code;
+      return wrapped;
+    }
+  }
+  return err;
+}
+
 function ignoreSocketError(): void {}
 
 function safeDestroySocket(socket: net.Socket): void {
@@ -301,6 +322,7 @@ async function connectViaProxy(
     const onConnect = () => {
       if (settled) return;
       settled = true;
+      configureConnectedSocket(proxySocket);
       cleanup();
       resolve();
     };
@@ -395,6 +417,8 @@ async function connectViaProxy(
     const onSecureConnect = () => {
       if (settled) return;
       settled = true;
+      configureConnectedSocket(proxySocket);
+      configureConnectedSocket(tlsSocket);
       cleanup();
       resolve(tlsSocket);
     };
@@ -472,6 +496,7 @@ async function connectDirect(
     const onSecureConnect = () => {
       if (settled) return;
       settled = true;
+      configureConnectedSocket(socket);
       cleanup();
       resolve(socket);
     };
@@ -898,14 +923,20 @@ export async function fetchWithAgyCliTransport(
   );
   const socket = await connectTls(parsedUrl, timeoutMs, signal, options.onDebug);
 
+  let writeError: Error | undefined;
+  const onEarlyError = (error: Error) => {
+    writeError ??= socketErrorWithContext(error, parsedUrl.hostname, "request write");
+    options.onDebug?.(
+      `agy transport socket error during request write to ${parsedUrl.hostname}: ${writeError.message}`,
+    );
+  };
+  socket.on("error", onEarlyError);
   try {
     if (signal?.aborted) {
       throw abortErrorForSignal(signal);
     }
-    socket.write(requestBytes);
-    options.onDebug?.(`agy transport request dispatched (${requestBytes.byteLength} bytes)`);
-
-    const { head, leftover } = await waitForHead(
+    // Start waitForHead before writing so synchronous/immediate write errors cannot race past it.
+    const headPromise = waitForHead(
       socket,
       timeoutMs,
       () => {
@@ -913,7 +944,35 @@ export async function fetchWithAgyCliTransport(
         safeDestroySocket(socket);
       },
       signal,
-    );
+    ).catch((err: unknown) => {
+      const contextual = socketErrorWithContext(
+        writeError ?? err,
+        parsedUrl.hostname,
+        "response header wait",
+      );
+      options.onDebug?.(
+        `agy transport error waiting for headers from ${parsedUrl.hostname}: ${contextual.message}`,
+      );
+      throw contextual;
+    });
+    try {
+      socket.write(requestBytes, (err) => {
+        if (err && !writeError) onEarlyError(err);
+      });
+    } catch (err) {
+      const thrown = socketErrorWithContext(err, parsedUrl.hostname, "request write");
+      onEarlyError(thrown);
+      void headPromise.catch(() => undefined);
+      throw writeError ?? thrown;
+    }
+    if (writeError) {
+      void headPromise.catch(() => undefined);
+      throw writeError;
+    }
+    options.onDebug?.(`agy transport request dispatched (${requestBytes.byteLength} bytes)`);
+
+    const { head, leftover } = await headPromise;
+    socket.off("error", onEarlyError);
     const parsedHead = parseResponseHead(head);
     options.onDebug?.(
       `agy transport response headers received: ${parsedHead.status} ${parsedHead.statusText}`,
@@ -932,7 +991,8 @@ export async function fetchWithAgyCliTransport(
       headers: parsedHead.headers,
     });
   } catch (error) {
+    socket.off("error", onEarlyError);
     safeDestroySocket(socket);
-    throw error;
+    throw socketErrorWithContext(error, parsedUrl.hostname, "request");
   }
 }

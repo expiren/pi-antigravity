@@ -1398,6 +1398,48 @@ const STREAM_HEADER_TIMEOUT_DEFAULT_MS = 180_000;
 const STREAM_STALL_TIMEOUT_DEFAULT_MS = 120_000;
 
 class RecoverableStreamError extends Error { }
+const TRANSIENT_SOCKET_CODES = new Set([
+	"ECONNRESET",
+	"ETIMEDOUT",
+	"EPIPE",
+	"ECONNABORTED",
+	"ECONNREFUSED",
+	"UND_ERR_SOCKET",
+	"ERR_SOCKET_CLOSED",
+]);
+const TRANSIENT_SOCKET_MESSAGE =
+	/ECONNRESET|socket hang up|connection closed before the body ended|Socket closed before response headers|TLS connection was established|network socket disconnected/i;
+const MAX_SAME_ACCOUNT_SOCKET_PASSES = 2;
+
+export function isTransientSocketError(error: unknown, signal?: AbortSignal): boolean {
+	if (signal?.aborted) return false;
+	const seen = new Set<unknown>();
+	let current: unknown = error;
+	while (current !== null && current !== undefined && !seen.has(current)) {
+		seen.add(current);
+		if (current instanceof Error) {
+			if (current.name === "AbortError") return false;
+			const code = (current as NodeJS.ErrnoException).code;
+			if (typeof code === "string" && TRANSIENT_SOCKET_CODES.has(code)) return true;
+			if (TRANSIENT_SOCKET_MESSAGE.test(current.message)) return true;
+			current = current.cause;
+			continue;
+		}
+		if (typeof current === "object") {
+			const record = current as { code?: unknown; message?: unknown; cause?: unknown };
+			if (typeof record.code === "string" && TRANSIENT_SOCKET_CODES.has(record.code)) return true;
+			if (typeof record.message === "string" && TRANSIENT_SOCKET_MESSAGE.test(record.message)) {
+				return true;
+			}
+			current = record.cause;
+			continue;
+		}
+		if (typeof current === "string" && TRANSIENT_SOCKET_MESSAGE.test(current)) return true;
+		break;
+	}
+	return false;
+}
+
 
 function envTimeoutMs(name: string, fallback: number): number {
 	const raw = antigravityEnv(name);
@@ -1611,7 +1653,6 @@ export async function fetchWithHeaderDeadline(
 }
 
 /** Exported for unit tests. */
-
 export async function streamResponse(
 	response: Response,
 	stream: AssistantMessageEventStream,
@@ -1619,6 +1660,7 @@ export async function streamResponse(
 	model?: Model<Api>,
 	firstContentMsOrCost: number | PricingResolver = streamFirstContentTimeoutMs(),
 	resolveCost: PricingResolver = costForModelId,
+	onStarted?: () => void,
 ): Promise<boolean> {
 	if (!response.body)
 		throw new RecoverableStreamError("Antigravity API returned an empty response");
@@ -1658,8 +1700,9 @@ export async function streamResponse(
 
 	const ensureStarted = () => {
 		if (!started) {
-			stream.push({ type: "start", partial: output });
 			started = true;
+			onStarted?.();
+			stream.push({ type: "start", partial: output });
 		}
 	};
 
@@ -1924,10 +1967,12 @@ export function streamAntigravity(
 			const maxTransientRotations = streamMaxTransientRotations();
 			let consecutiveTransient429 = 0;
 
+			let sameAccountSocketRetries = 0;
 			while (true) {
 				if (opts.signal?.aborted) throw new Error("Request was aborted");
 				response = undefined;
 				let sameAccountLicenseRetries = 0;
+				let started = false;
 				try {
 					for (let candIdx = 0; candIdx < runtimeCandidates.length; candIdx++) {
 						runtimeModel = runtimeCandidates[candIdx]!;
@@ -1967,19 +2012,35 @@ export function streamAntigravity(
 							),
 						);
 
-						for (const endpoint of endpointCandidates()) {
+						const endpoints = endpointCandidates();
+						for (let epIdx = 0; epIdx < endpoints.length; epIdx++) {
+							const endpoint = endpoints[epIdx];
 							setLastEndpoint(endpoint);
-							response = await fetchWithHeaderDeadline(
-								`${endpoint}/v1internal:streamGenerateContent?alt=sse`,
-								{
-									method: "POST",
-									headers: requestHeaders,
-									body,
-								},
-								opts.signal,
-								streamHeaderTimeoutMs(),
-								streamStallTimeoutMs(),
-							);
+							try {
+								response = await fetchWithHeaderDeadline(
+									`${endpoint}/v1internal:streamGenerateContent?alt=sse`,
+									{
+										method: "POST",
+										headers: requestHeaders,
+										body,
+									},
+									opts.signal,
+									streamHeaderTimeoutMs(),
+									streamStallTimeoutMs(),
+								);
+							} catch (err) {
+								if (opts.signal?.aborted) throw err;
+								if (
+									isTransientSocketError(err, opts.signal) ||
+									err instanceof AgyResponseHeaderTimeoutError
+								) {
+									setLastError(safeError(err));
+									response = undefined;
+									if (epIdx + 1 < endpoints.length) continue;
+									throw err;
+								}
+								throw err;
+							}
 							setLastStatus(response.status);
 							if (response.ok) break;
 							lastText = await response.text();
@@ -2102,10 +2163,34 @@ export function streamAntigravity(
 					// Avoid narrowing: streamResponse updates this field while parsing.
 					Object.assign(output, { stopReason: "stop" });
 
-					received = await streamResponse(response, stream, output, model, undefined, opts.pricingResolver);
+					received = await streamResponse(
+						response,
+						stream,
+						output,
+						model,
+						undefined,
+						opts.pricingResolver,
+						() => {
+							started = true;
+						},
+					);
 					if (received) break;
 					throw new RecoverableStreamError("Antigravity API returned an empty response");
 				} catch (rawError) {
+					if (
+						!opts.signal?.aborted &&
+						!started &&
+						output.content.length === 0 &&
+						isTransientSocketError(rawError, opts.signal) &&
+						sameAccountSocketRetries < MAX_SAME_ACCOUNT_SOCKET_PASSES
+					) {
+						const baseMs = sameAccountSocketRetries === 0 ? 500 : 1_500;
+						const jitterMs = Math.floor(baseMs * 0.25 * Math.random());
+						sameAccountSocketRetries++;
+						setLastError(safeError(rawError));
+						await _rotationSleep(baseMs + jitterMs, opts.signal);
+						continue;
+					}
 					const error =
 						rawError instanceof AgyResponseHeaderTimeoutError ||
 						rawError instanceof AgyResponseIdleTimeoutError
