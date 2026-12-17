@@ -1973,6 +1973,7 @@ export function streamAntigravity(
 				response = undefined;
 				let sameAccountLicenseRetries = 0;
 				let started = false;
+				let bodyReadReset = false;
 				try {
 					for (let candIdx = 0; candIdx < runtimeCandidates.length; candIdx++) {
 						runtimeModel = runtimeCandidates[candIdx]!;
@@ -2043,10 +2044,20 @@ export function streamAntigravity(
 							}
 							setLastStatus(response.status);
 							if (response.ok) break;
-							lastText = await response.text();
+							bodyReadReset = false;
+							try {
+								lastText = await response.text();
+							} catch (bodyErr) {
+								if (opts.signal?.aborted) throw bodyErr;
+								bodyReadReset = true;
+								lastText = safeError(bodyErr);
+								setLastError(lastText);
+							}
 							if (
 								response.status === 429 ||
-								(response.status === 403 && isIneligibleAccountFailure(response.status, lastText))
+								(!bodyReadReset &&
+									response.status === 403 &&
+									isIneligibleAccountFailure(response.status, lastText))
 							) {
 								break;
 							}
@@ -2133,7 +2144,9 @@ export function streamAntigravity(
 						const friendly = friendlyAntigravityError(response?.status, lastText);
 						if (
 							response?.status === 429 ||
-							(response?.status === 403 && isIneligibleAccountFailure(response.status, lastText)) ||
+							(!bodyReadReset &&
+								response?.status === 403 &&
+								isIneligibleAccountFailure(response.status, lastText)) ||
 							((response?.status === 401 || response?.status === 403) &&
 								typeof credentialSource?.failed === "function" &&
 								effectiveRoutingMode === "sticky-failover")
@@ -2181,6 +2194,8 @@ export function streamAntigravity(
 						!opts.signal?.aborted &&
 						!started &&
 						output.content.length === 0 &&
+						(!response || response.ok) &&
+						!(rawError instanceof RecoverableStreamError) &&
 						isTransientSocketError(rawError, opts.signal) &&
 						sameAccountSocketRetries < MAX_SAME_ACCOUNT_SOCKET_PASSES
 					) {

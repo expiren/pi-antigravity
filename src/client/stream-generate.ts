@@ -312,7 +312,13 @@ export async function streamGenerateContent(options: {
         options.transportOptions,
       );
       if (!response.ok) {
-        const rawBody = await response.text();
+        let rawBody: string;
+        try {
+          rawBody = await response.text();
+        } catch (bodyError) {
+          if (options.signal?.aborted) return abortedResult();
+          rawBody = safeError(bodyError);
+        }
         const message = jsonOrTextError(rawBody).slice(0, 400);
         last = failure(message, {
           status: response.status,

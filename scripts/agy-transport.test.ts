@@ -742,5 +742,80 @@ describe("agy transport", () => {
         expect(await settledWithin(peerClosed)).toEqual({ value: undefined });
       });
     });
+
+    it("preserves complete Content-Length body in leftover when socket immediately resets", async () => {
+      const payload = JSON.stringify({ error: { code: 403, message: "forbidden" } });
+      await withBodyPeer("", false, async ({ client }) => {
+        const body = buildResponseStream(
+          client,
+          Buffer.from(payload, "utf8"),
+          length(Buffer.byteLength(payload)),
+          undefined,
+          30_000,
+          undefined,
+          "cloudcode-pa.googleapis.com",
+        );
+        const resetErr = new Error("read ECONNRESET");
+        (resetErr as NodeJS.ErrnoException).code = "ECONNRESET";
+        client.emit("error", resetErr);
+        expect(await settledWithin(new Response(body).text())).toEqual({
+          value: payload,
+        });
+      });
+    });
+
+    it("preserves complete chunked body when socket emits trailing ECONNRESET", async () => {
+      const payload = JSON.stringify({ error: { code: 429, message: "quota" } });
+      const chunk = `${Buffer.byteLength(payload).toString(16)}\r\n${payload}\r\n0\r\n\r\n`;
+      await withBodyPeer("", false, async ({ client }) => {
+        const body = buildResponseStream(
+          client,
+          Buffer.alloc(0),
+          chunked,
+          undefined,
+          30_000,
+          undefined,
+          "cloudcode-pa.googleapis.com",
+        );
+        const textPromise = new Response(body).text();
+        client.push(Buffer.from(chunk, "utf8"));
+        await new Promise((resolve) => setImmediate(resolve));
+        const resetErr = new Error("read ECONNRESET");
+        (resetErr as NodeJS.ErrnoException).code = "ECONNRESET";
+        client.emit("error", resetErr);
+        expect(await settledWithin(textPromise)).toEqual({
+          value: payload,
+        });
+      });
+    });
+
+    it("rejects genuinely incomplete body on ECONNRESET with hostname and response body context", async () => {
+      await withBodyPeer("", false, async ({ client }) => {
+        const body = buildResponseStream(
+          client,
+          Buffer.from("partial", "utf8"),
+          length(50),
+          undefined,
+          30_000,
+          undefined,
+          "daily-cloudcode-pa.googleapis.com",
+        );
+        const resetErr = new Error("read ECONNRESET");
+        (resetErr as NodeJS.ErrnoException).code = "ECONNRESET";
+        setImmediate(() => {
+          client.emit("error", resetErr);
+        });
+        let caught: unknown;
+        try {
+          await new Response(body).text();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toContain("ECONNRESET");
+        expect((caught as Error).message).toContain("daily-cloudcode-pa.googleapis.com");
+        expect((caught as Error).message).toContain("response body");
+      });
+    });
   });
 });

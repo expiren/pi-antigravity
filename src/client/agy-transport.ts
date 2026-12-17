@@ -751,17 +751,9 @@ export function buildResponseStream(
   signal?: AbortSignal | null,
   idleTimeoutMs?: number,
   onDebug?: (message: string) => void,
+  hostname?: string,
 ): ReadableStream<Uint8Array> {
   const source = new PassThrough();
-  if (leftover.length > 0) {
-    source.write(leftover);
-  }
-  if (socket.readableEnded) {
-    source.end();
-  } else {
-    socket.pipe(source);
-  }
-
   const stages: Readable[] = [source];
   let framing: FramedBodyStream | undefined;
   let responseBody: Readable = source;
@@ -782,9 +774,49 @@ export function buildResponseStream(
     stages.push(responseBody);
   }
 
+  let framingEnded = false;
+  framing?.once("end", () => {
+    framingEnded = true;
+  });
+  const isFramingComplete = (): boolean => Boolean(framingEnded || framing?.complete);
+  const contextualizeBodyError = (error: unknown): Error => {
+    const err = error instanceof Error ? error : new Error(String(error));
+    return hostname ? socketErrorWithContext(err, hostname, "response body") : err;
+  };
+
+  // If leftover already holds the full declared Content-Length (including 0) or
+  // the complete chunked body, finish source immediately and close the socket
+  // without piping so a trailing TCP RST cannot destroy already-received bytes.
+  const hasCompleteContentLength =
+    typeof head.contentLength === "number" && leftover.byteLength >= head.contentLength;
+  let completedFromLeftover = false;
+  if (hasCompleteContentLength) {
+    const bodyBytes = leftover.subarray(0, head.contentLength);
+    if (bodyBytes.length > 0) {
+      source.write(bodyBytes);
+    }
+    source.end();
+    safeDestroySocket(socket);
+    completedFromLeftover = true;
+  } else {
+    if (leftover.length > 0) {
+      source.write(leftover);
+    }
+    if (isFramingComplete()) {
+      source.end();
+      safeDestroySocket(socket);
+      completedFromLeftover = true;
+    } else if (socket.readableEnded) {
+      source.end();
+    } else {
+      socket.pipe(source);
+    }
+  }
+
   let settled = false;
   let socketEnded = socket.readableEnded;
   let idleFailure: AgyResponseIdleTimeoutError | undefined;
+  let pendingSocketError: Error | undefined;
 
   // Idle-read watchdog: if no body bytes arrive within idleTimeoutMs, fail the
   // body so a hung/stalled response can't hold the connection forever.
@@ -796,7 +828,7 @@ export function buildResponseStream(
     }
   };
   const armIdle = () => {
-    if (!idleTimeoutMs || idleTimeoutMs <= 0) return;
+    if (completedFromLeftover || !idleTimeoutMs || idleTimeoutMs <= 0) return;
     clearIdle();
     idleTimer = setTimeout(() => {
       onDebug?.(`agy transport idle timeout after ${idleTimeoutMs}ms with no body data`);
@@ -820,14 +852,64 @@ export function buildResponseStream(
     // EOF: the framing decoders now decide whether the body was complete.
     socketEnded = true;
   };
-  const onSocketClose = () => {
-    // A close without EOF before the framing finished means bytes are missing.
-    if (!idleFailure && !socketEnded && !framing?.complete) {
-      settle(new Error("Antigravity response connection closed before the body ended"));
-    }
+  const detachSocket = () => {
+    clearIdle();
+    socket.off("data", armIdle);
+    socket.off("end", onSocketEnd);
+    socket.off("close", onSocketClose);
+    socket.unpipe(source);
+    safeDestroySocket(socket);
   };
-  const fail = (error: unknown) =>
+  const hasQueuedFramingBytes = (): boolean =>
+    Boolean(
+      framing &&
+        (source.readableLength > 0 || source.writableLength > 0 || framing.writableLength > 0),
+    );
+  const onSocketClose = () => {
+    if (settled || idleFailure || socketEnded) return;
+    if (isFramingComplete()) {
+      detachSocket();
+      if (!source.writableEnded) source.end();
+      return;
+    }
+    const closeError = new Error("Antigravity response connection closed before the body ended");
+    if (hasQueuedFramingBytes()) {
+      pendingSocketError = closeError;
+      detachSocket();
+      if (!source.writableEnded) source.end();
+      return;
+    }
+    settle(closeError);
+  };
+  const onSocketError = (error: unknown) => {
+    if (settled || idleFailure) return;
+    if (isFramingComplete()) {
+      onDebug?.(
+        `agy transport ignoring trailing socket error after complete body${hostname ? ` from ${hostname}` : ""}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      detachSocket();
+      if (!source.writableEnded) source.end();
+      return;
+    }
+    const contextual = contextualizeBodyError(error);
+    if (hasQueuedFramingBytes()) {
+      pendingSocketError = contextual;
+      detachSocket();
+      if (!source.writableEnded) source.end();
+      return;
+    }
+    onDebug?.(
+      `agy transport response body error${hostname ? ` from ${hostname}` : ""}: ${contextual.message}`,
+    );
+    settle(contextual);
+  };
+  const onStageError = (error: unknown) => {
+    if (!isFramingComplete() && pendingSocketError) {
+      settle(pendingSocketError);
+      return;
+    }
     settle(error instanceof Error ? error : new Error(String(error)));
+  };
 
   // Ends the body's ownership of the socket, once. With an error, the body is
   // errored with it so the reader sees the real cause.
@@ -840,7 +922,7 @@ export function buildResponseStream(
     socket.off("close", onSocketClose);
     signal?.removeEventListener("abort", abort);
     socket.unpipe(source);
-    socket.destroy();
+    safeDestroySocket(socket);
     for (const stage of stages) {
       if (stage !== responseBody && !stage.destroyed) stage.destroy();
     }
@@ -850,18 +932,20 @@ export function buildResponseStream(
     }
   }
 
-  // The socket keeps this listener after settling: a late socket error must
-  // never become an unhandled 'error' event.
-  socket.on("error", fail);
-  socket.on("data", armIdle);
-  socket.once("end", onSocketEnd);
-  socket.once("close", onSocketClose);
-  for (const stage of stages) stage.on("error", fail);
+  if (!completedFromLeftover) {
+    // The socket keeps this listener after settling: a late socket error must
+    // never become an unhandled 'error' event.
+    socket.on("error", onSocketError);
+    socket.on("data", armIdle);
+    socket.once("end", onSocketEnd);
+    socket.once("close", onSocketClose);
+  }
+  for (const stage of stages) stage.on("error", onStageError);
   responseBody.once("end", () => settle());
   // A cancelled Web body destroys its Node stream without an end or error.
   responseBody.once("close", () => settle());
   armIdle();
-  if (socket.destroyed && !socketEnded && !framing?.complete) {
+  if (!completedFromLeftover && socket.destroyed && !socketEnded && !isFramingComplete()) {
     onSocketClose();
   } else if (signal?.aborted) {
     abort();
@@ -984,6 +1068,7 @@ export async function fetchWithAgyCliTransport(
       signal,
       idleTimeoutMs,
       options.onDebug,
+      parsedUrl.hostname,
     );
     return new Response(bodyStream, {
       status: parsedHead.status,

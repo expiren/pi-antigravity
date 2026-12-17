@@ -2898,4 +2898,172 @@ describe("accountRouting modes and sticky-failover rollover", () => {
       resetDiagnosticsForTests();
     }
   }, 15_000);
+
+  it("streamAntigravity handles 403 whose response.text() throws ECONNRESET via endpoint failover, sticky-failover, and transient-license recovery", async () => {
+    const now = Date.UTC(2026, 9, 25, 11);
+    const origFetch = globalThis.fetch;
+    const origSleep = _rotationSleep;
+    const prevBaseUrl = process.env.ANTIGRAVITY_BASE_URL;
+    delete process.env.ANTIGRAVITY_BASE_URL;
+
+    const sseOk = (text = "ok") =>
+      new Response(
+        `data: ${JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text }] }, finishReason: "STOP" }],
+          },
+        })}\n\ndata: [DONE]\n\n`,
+        { status: 200 },
+      );
+    const econnreset403Response = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            const err = new Error("read ECONNRESET (daily-cloudcode-pa.googleapis.com during response body)");
+            (err as NodeJS.ErrnoException).code = "ECONNRESET";
+            controller.error(err);
+          },
+        }),
+        { status: 403 },
+      );
+
+    const sleepDelays: number[] = [];
+    _setRotationSleep(async (ms, signal) => {
+      if (signal?.aborted) throw new Error("Request was aborted");
+      sleepDelays.push(ms);
+    });
+
+    try {
+      // 1. 403 with response.text() throwing ECONNRESET on endpoint #1 fails over to endpoint #2 on same account with zero auth_error cooldown.
+      const dir1 = seedAccountsStore(
+        [
+          { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+          { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+        ],
+        "alice@example.com",
+      );
+      delete process.env.ANTIGRAVITY_BASE_URL;
+      setGlobalAccountRouting("sticky-failover");
+      const calls1: Array<{ host: string; token: string }> = [];
+      globalThis.fetch = async (input, init) => {
+        const host = new URL(String(input)).hostname;
+        const token = (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+        calls1.push({ host, token });
+        if (host === "daily-cloudcode-pa.googleapis.com") {
+          return econnreset403Response();
+        }
+        return sseOk("ep2-ok");
+      };
+      const store1 = new HealthStore(join(dir1, "antigravity-account-health.json"), { now: () => now });
+      const src1 = new PersistentCredentialSource("gemini-4-hydrogen-low", store1, () => now);
+      const ev1 = [];
+      for await (const e of streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src1 },
+      )) {
+        ev1.push(e);
+      }
+      expect(ev1.at(-1)?.type).toBe("done");
+      expect(calls1).toEqual([
+        { host: "daily-cloudcode-pa.googleapis.com", token: "tok-a" },
+        { host: "daily-cloudcode-pa.sandbox.googleapis.com", token: "tok-a" },
+      ]);
+      const aliceScope1 = healthScope("alice@example.com", "proj-a", "gemini-4-hydrogen-low");
+      const rec1 = Object.values(store1.snapshot().records).find(
+        (r) => r.accountHash === aliceScope1.accountHash && r.model === "gemini-4-hydrogen-low",
+      );
+      expect(rec1?.status).not.toBe("auth_error");
+      expect(loadAccountStore().activeAccountId).toBe("alice@example.com");
+
+      // 2. 403 with response.text() throwing ECONNRESET on all endpoints rolls over in sticky-failover cleanly.
+      const dir2 = seedAccountsStore(
+        [
+          { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+          { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+        ],
+        "alice@example.com",
+      );
+      delete process.env.ANTIGRAVITY_BASE_URL;
+      setGlobalAccountRouting("sticky-failover");
+      const calls2: Array<{ host: string; token: string }> = [];
+      globalThis.fetch = async (input, init) => {
+        const host = new URL(String(input)).hostname;
+        const token = (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+        calls2.push({ host, token });
+        if (token === "tok-a") {
+          return econnreset403Response();
+        }
+        return sseOk("bob-ok");
+      };
+      const store2 = new HealthStore(join(dir2, "antigravity-account-health.json"), { now: () => now });
+      const src2 = new PersistentCredentialSource("gemini-4-hydrogen-low", store2, () => now);
+      const ev2 = [];
+      for await (const e of streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src2 },
+      )) {
+        ev2.push(e);
+      }
+      expect(ev2.at(-1)?.type).toBe("done");
+      expect(calls2.some((c) => c.token === "tok-a")).toBe(true);
+      expect(calls2.some((c) => c.token === "tok-b")).toBe(true);
+      expect(loadAccountStore().activeAccountId).toBe("bob@example.com");
+      const aliceScope2 = healthScope("alice@example.com", "proj-a", "gemini-4-hydrogen-low");
+      const rec2 = Object.values(store2.snapshot().records).find(
+        (r) => r.accountHash === aliceScope2.accountHash && r.model === "gemini-4-hydrogen-low",
+      );
+      expect(rec2?.reason).toBe("authorization_denied");
+
+      // 3. 403 with "You do not have a valid license..." body survives trailing RST and triggers same-account transient-license retry.
+      const dir3 = seedAccountsStore(
+        [
+          { id: "alice@example.com", access: "tok-a", refresh: "ref-a", projectId: "proj-a" },
+          { id: "bob@example.com", access: "tok-b", refresh: "ref-b", projectId: "proj-b" },
+        ],
+        "alice@example.com",
+      );
+      delete process.env.ANTIGRAVITY_BASE_URL;
+      setGlobalAccountRouting("sticky-failover");
+      sleepDelays.length = 0;
+      let licenseCalls = 0;
+      globalThis.fetch = async () => {
+        licenseCalls++;
+        if (licenseCalls <= 3) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 403,
+                message:
+                  "You do not have a valid license of this product. Please contact your administrator to request a license.",
+              },
+            }),
+            { status: 403, headers: { "content-type": "application/json" } },
+          );
+        }
+        return sseOk("license-recovered");
+      };
+      const store3 = new HealthStore(join(dir3, "antigravity-account-health.json"), { now: () => now });
+      const src3 = new PersistentCredentialSource("gemini-4-hydrogen-low", store3, () => now);
+      const ev3 = [];
+      for await (const e of streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: src3 },
+      )) {
+        ev3.push(e);
+      }
+      expect(ev3.at(-1)?.type).toBe("done");
+      expect(licenseCalls).toBe(4);
+      expect(sleepDelays).toEqual([1_000]);
+      expect(loadAccountStore().activeAccountId).toBe("alice@example.com");
+    } finally {
+      _setRotationSleep(origSleep);
+      globalThis.fetch = origFetch;
+      if (prevBaseUrl === undefined) delete process.env.ANTIGRAVITY_BASE_URL;
+      else process.env.ANTIGRAVITY_BASE_URL = prevBaseUrl;
+      resetDiagnosticsForTests();
+    }
+  }, 15_000);
 });
