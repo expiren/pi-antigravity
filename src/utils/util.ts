@@ -185,7 +185,7 @@ export function antigravityRequestEnvelope(
   const nonGeminiLabel = isNonGemini ? "true" : "false";
   const modelEnum = getModelEnum(wireModelId);
 
-  // Exact 10 agy 1.5.28 CLI labels in alphabetical key order.
+  // Exact 10 agy 1.6.1 CLI labels in alphabetical key order.
   const labels: Record<string, string> = {
     cascade_id: cascadeId,
     last_step_index: lastStepIndex,

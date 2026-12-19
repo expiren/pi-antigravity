@@ -644,7 +644,7 @@ assert(h4Sonar, "sonar is an independent selectable model");
 
 resetAntigravityCatalogForTests();
 
-// ── Gemini Helium: grouping, 512K context window, 64K maxTokens, and top-tier sorting ──
+// ── Gemini Helium: grouping, 512K context window, 256K maxTokens, and top-tier sorting ──
 const heliumCatalog = buildAntigravityCatalog(
   {
     "claude-opus-5-5": info("Claude Opus 5.5 (Thinking)", { maxOutputTokens: 128000 }),
@@ -661,7 +661,7 @@ const helium = heliumCatalog.models.find((m) => m.id === "gemini-helium");
 assert(helium, "helium groups into gemini-helium");
 assert(helium.name === "Gemini Helium (Antigravity)", "helium display name");
 assert(helium.contextWindow === 524288, "helium has 524288 context window");
-assert(helium.maxTokens === 65536, "helium has 65536 maxTokens");
+assert(helium.maxTokens === 262144, "helium has 262144 maxTokens");
 assert(
   helium.cost.input === 1.5 &&
     helium.cost.output === 7.5 &&
@@ -686,7 +686,7 @@ assert(
   "helium sorts ahead of gemini-4-hydrogen",
 );
 
-// Synthesized helium without helium in fallback still gets 524288 contextWindow & 65536 maxTokens.
+// Synthesized helium without helium in fallback still gets 524288 contextWindow & 262144 maxTokens.
 const fallbackWithoutHelium: AntigravityCatalog = {
   models: fallback.models.filter((m) => m.id !== "gemini-helium"),
   routing: Object.fromEntries(
@@ -705,7 +705,7 @@ const synthesizedHeliumCatalog = buildAntigravityCatalog(
 );
 const synthHelium = synthesizedHeliumCatalog.models.find((m) => m.id === "gemini-helium");
 assert(synthHelium?.contextWindow === 524288, "synthesized helium keeps 524288 contextWindow");
-assert(synthHelium?.maxTokens === 65536, "synthesized helium keeps 65536 maxTokens");
+assert(synthHelium?.maxTokens === 262144, "synthesized helium keeps 262144 maxTokens");
 assert(synthHelium?.cost.cacheRead === 0.075, "synthesized helium uses geminiHeliumCost");
 assert(
   synthesizedHeliumCatalog.models[0]?.id === "gemini-helium",

@@ -69,11 +69,11 @@ export const RUNTIME_MAX_OUTPUT_TOKENS: Record<string, number> = {
   "gemini-4-hydrogen-tiered-xhigh": 262144,
   "gemini-4-hydrogen-sonar": 65536,
   // Gemini Helium
-  "gemini-helium": 65536,
-  "gemini-helium-low": 65536,
-  "gemini-helium-medium": 65536,
-  "gemini-helium-high": 65536,
-  "gemini-helium-xhigh": 65536,
+  "gemini-helium": 262144,
+  "gemini-helium-low": 262144,
+  "gemini-helium-medium": 262144,
+  "gemini-helium-high": 262144,
+  "gemini-helium-xhigh": 262144,
   "gemini-3.7-flash": 65536,
   "gemini-3.7-flash-tiered": 65536,
   // Retain rollout-era IDs for compatibility with pinned runtime overrides.
@@ -233,7 +233,7 @@ export const ANTIGRAVITY_MODELS: ProviderModelConfig[] = [
     inputLimits: geminiInputLimits,
     cost: geminiHeliumCost,
     contextWindow: 524288,
-    maxTokens: 65536,
+    maxTokens: 262144,
   },
   {
     id: "gemini-3.5-flash-lite",

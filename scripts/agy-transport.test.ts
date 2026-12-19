@@ -16,7 +16,7 @@ import {
 } from "../src/client/agy-transport.js";
 import { defaultUserAgent } from "../src/client/fingerprint.js";
 
-const EXPECTED_AGY_1528_HEADER_ORDER = [
+const EXPECTED_AGY_WIRE_HEADER_ORDER = [
   "Host",
   "User-Agent",
   "Content-Length",
@@ -187,7 +187,7 @@ describe("agy transport", () => {
     expect(DEFAULT_AGY_IDLE_TIMEOUT_MS).toBe(180_000);
   });
 
-  it("preserves the exact 6-header agy 1.5.28 wire order and strips extra headers", () => {
+  it("preserves the exact 6-header agy 1.6.1 wire order and strips extra headers", () => {
     const body = JSON.stringify({ request: { contents: [] } });
     const pairs = buildAgyCliHeaderPairs(
       "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
@@ -206,7 +206,7 @@ describe("agy transport", () => {
       },
     );
 
-    expect(pairs.map(([name]) => name)).toEqual(EXPECTED_AGY_1528_HEADER_ORDER);
+    expect(pairs.map(([name]) => name)).toEqual(EXPECTED_AGY_WIRE_HEADER_ORDER);
     expect(pairs).toEqual([
       ["Host", "daily-cloudcode-pa.googleapis.com"],
       ["User-Agent", defaultUserAgent()],
@@ -303,7 +303,7 @@ describe("agy transport", () => {
       const lines = capturedRequestHead.split("\r\n");
       expect(lines[0]).toBe("POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1");
       const headerNames = lines.slice(1).map((line) => line.split(":", 1)[0]);
-      expect(headerNames).toEqual(EXPECTED_AGY_1528_HEADER_ORDER);
+      expect(headerNames).toEqual(EXPECTED_AGY_WIRE_HEADER_ORDER);
       expect(lines[1]).toBe("Host: daily-cloudcode-pa.googleapis.com");
       expect(lines[2]).toBe(`User-Agent: ${defaultUserAgent()}`);
       expect(lines[3]).toBe(`Content-Length: ${Buffer.byteLength(reqBody)}`);

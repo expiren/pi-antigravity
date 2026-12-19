@@ -1223,7 +1223,7 @@ export function buildRequest(
 		runtimeModel.startsWith("gpt-oss-") ||
 		(!model.id.startsWith("gemini-") && !runtimeModel.startsWith("gemini-"));
 
-	// Pure agy 1.5.28 CLI wire alignment:
+	// Pure agy 1.6.1 CLI wire alignment:
 	// - step in requestId (.../<step>) equals contents.length (total content blocks)
 	// - last_step_index is 0-based index of the last content block (contents.length - 1)
 	// - request_id is ${trajectoryId}-${requestIndex} (0-based HTTP request sequence counter)
@@ -1250,7 +1250,7 @@ export function buildRequest(
 		sessionId,
 	});
 
-	// Exact agy 1.5.28 request key order:
+	// Exact agy 1.6.1 request key order:
 	// contents, systemInstruction, tools, labels, generationConfig, sessionId (no toolConfig).
 	const request: GeminiRequestBody = {
 		contents,

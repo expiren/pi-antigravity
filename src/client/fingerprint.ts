@@ -1,7 +1,7 @@
 import { antigravityEnv } from "../utils/util.js";
 
-export const AGY_CLI_VERSION = "1.5.28";
-export const AGY_CLI_CHANGE_LIST = "1040625269";
+export const AGY_CLI_VERSION = "1.6.1";
+export const AGY_CLI_CHANGE_LIST = "1048171266";
 
 const OS_TYPE_MAP = new Map<string, string>([
   ["win32", "windows"],
@@ -15,7 +15,7 @@ const ARCH_MAP = new Map<string, string>([
   ["arm64", "arm64"],
 ]);
 
-/** Default User-Agent matching pure Antigravity CLI 1.5.28 wire fingerprint. */
+/** Default User-Agent matching pure Antigravity CLI 1.6.1 wire fingerprint. */
 export function defaultUserAgent(
   platform: string = process.platform,
   arch: string = process.arch,

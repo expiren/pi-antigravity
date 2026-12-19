@@ -106,21 +106,21 @@ const readTool: Tool = {
   },
 } as Tool;
 
-describe("agy 1.5.28 wire alignment", () => {
+describe("agy 1.6.1 wire alignment", () => {
   afterEach(() => {
     _setAgyTransport(undefined);
     clearProjectCache();
     clearSessionTrajectoryMap();
   });
 
-  it("emits agy 1.5.28 User-Agent and zero non-agy headers", () => {
-    expect(AGY_CLI_VERSION).toBe("1.5.28");
-    expect(AGY_CLI_CHANGE_LIST).toBe("1040625269");
+  it("emits agy 1.6.1 User-Agent and zero non-agy headers", () => {
+    expect(AGY_CLI_VERSION).toBe("1.6.1");
+    expect(AGY_CLI_CHANGE_LIST).toBe("1048171266");
     expect(defaultUserAgent("win32", "x64")).toBe(
-      "antigravity/cli/1.5.28 (aidev_client; os_type=windows; arch=amd64; cl=1040625269; auth_method=consumer)",
+      "antigravity/cli/1.6.1 (aidev_client; os_type=windows; arch=amd64; cl=1048171266; auth_method=consumer)",
     );
     expect(defaultUserAgent("darwin", "arm64")).toBe(
-      "antigravity/cli/1.5.28 (aidev_client; os_type=darwin; arch=arm64; cl=1040625269; auth_method=consumer)",
+      "antigravity/cli/1.6.1 (aidev_client; os_type=darwin; arch=arm64; cl=1048171266; auth_method=consumer)",
     );
 
     const headers = antigravityHeaders("tok-123");

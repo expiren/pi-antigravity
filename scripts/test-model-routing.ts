@@ -850,7 +850,7 @@ assert.equal(getMaxOutputTokens("gemini-4-hydrogen", "gemini-4-hydrogen-high"), 
 assert.equal(getMaxOutputTokens("gemini-4-hydrogen", "gemini-4-hydrogen-xhigh"), 262144);
 assert.equal(getMaxOutputTokens("gemini-4-hydrogen", "gemini-4-hydrogen-sonar"), 65536);
 assert.equal(ANTIGRAVITY_ROUTING["gemini-helium"]?.defaultRequestId, "gemini-helium-high");
-assert.equal(getMaxOutputTokens("gemini-helium", "gemini-helium-high"), 65536);
+assert.equal(getMaxOutputTokens("gemini-helium", "gemini-helium-high"), 262144);
 assert.equal(getContextWindow("gemini-helium", "gemini-helium-high"), 524288);
 assert.equal(getContextWindow("gemini-helium", "gemini-helium-xhigh"), 524288);
 
@@ -927,7 +927,7 @@ for (const [reasoning, thinkingBudget, runtime] of [
 
 const heliumModel = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-helium")! as Model<Api>;
 assert.equal(heliumModel.contextWindow, 524288);
-assert.equal(heliumModel.maxTokens, 65536);
+assert.equal(heliumModel.maxTokens, 262144);
 for (const [reasoning, thinkingBudget, runtime] of [
   ["off", 0, "gemini-helium-low"],
   ["low", 1000, "gemini-helium-low"],
@@ -938,7 +938,7 @@ for (const [reasoning, thinkingBudget, runtime] of [
   const req = buildRequest(heliumModel, dummyContext, "test-proj", { reasoning }, runtime);
   assert.equal(req.request.generationConfig?.thinkingConfig?.thinkingBudget, thinkingBudget);
   assert.equal(req.request.generationConfig?.thinkingConfig?.includeThoughts, reasoning !== "off");
-  assert.equal(req.request.generationConfig?.maxOutputTokens, 65536);
+  assert.equal(req.request.generationConfig?.maxOutputTokens, 262144);
 }
 
 const flash37Model = { ...model, id: "gemini-3.7-flash", maxTokens: 65536 };
@@ -1476,27 +1476,27 @@ assert.equal(heliumCost?.cacheRead, 0.075);
     process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch;
   assert.equal(
     defaultUserAgent(),
-    `antigravity/cli/1.5.28 (aidev_client; os_type=${expectedOs}; arch=${expectedArch}; cl=1040625269; auth_method=consumer)`,
+    `antigravity/cli/1.6.1 (aidev_client; os_type=${expectedOs}; arch=${expectedArch}; cl=1048171266; auth_method=consumer)`,
   );
   assert.equal(
     defaultUserAgent("win32", "x64"),
-    "antigravity/cli/1.5.28 (aidev_client; os_type=windows; arch=amd64; cl=1040625269; auth_method=consumer)",
+    "antigravity/cli/1.6.1 (aidev_client; os_type=windows; arch=amd64; cl=1048171266; auth_method=consumer)",
   );
   assert.equal(
     defaultUserAgent("darwin", "arm64"),
-    "antigravity/cli/1.5.28 (aidev_client; os_type=darwin; arch=arm64; cl=1040625269; auth_method=consumer)",
+    "antigravity/cli/1.6.1 (aidev_client; os_type=darwin; arch=arm64; cl=1048171266; auth_method=consumer)",
   );
   assert.equal(
     defaultUserAgent("linux", "x64"),
-    "antigravity/cli/1.5.28 (aidev_client; os_type=linux; arch=amd64; cl=1040625269; auth_method=consumer)",
+    "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266; auth_method=consumer)",
   );
   assert.equal(
     defaultUserAgent("linux", "ia32"),
-    "antigravity/cli/1.5.28 (aidev_client; os_type=linux; arch=386; cl=1040625269; auth_method=consumer)",
+    "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=386; cl=1048171266; auth_method=consumer)",
   );
   assert.equal(
     defaultUserAgent("freebsd", "riscv64"),
-    "antigravity/cli/1.5.28 (aidev_client; os_type=freebsd; arch=riscv64; cl=1040625269; auth_method=consumer)",
+    "antigravity/cli/1.6.1 (aidev_client; os_type=freebsd; arch=riscv64; cl=1048171266; auth_method=consumer)",
   );
 }
 
@@ -1540,7 +1540,7 @@ const EXPECTED_10_LABEL_KEYS = [
   "used_non_gemini_model",
 ];
 
-// Wire fingerprint: Envelope & labels normalization (agy 1.5.28)
+// Wire fingerprint: Envelope & labels normalization (agy 1.6.1)
 // 1. antigravityRequestEnvelope backwards compatibility and options support
 const envDefault = antigravityRequestEnvelope("gemini-3.7-flash-high", false);
 assert.deepEqual(Object.keys(envDefault.labels), EXPECTED_10_LABEL_KEYS);
@@ -1872,7 +1872,7 @@ const autoReq = buildRequest(
 );
 assert.equal(autoReq.request.toolConfig, undefined);
 
-// 6. Explicit toolChoice: "none" -> toolConfig omitted in agy 1.5.28
+// 6. Explicit toolChoice: "none" -> toolConfig omitted in agy 1.6.1
 const noneReq = buildRequest(
   flash37Model,
   dummyToolsContext,
@@ -1882,7 +1882,7 @@ const noneReq = buildRequest(
 );
 assert.equal(noneReq.request.toolConfig, undefined);
 
-// 7. Explicit toolChoice: "any" / "required" -> toolConfig omitted in agy 1.5.28
+// 7. Explicit toolChoice: "any" / "required" -> toolConfig omitted in agy 1.6.1
 const anyReq = buildRequest(
   flash37Model,
   dummyToolsContext,
