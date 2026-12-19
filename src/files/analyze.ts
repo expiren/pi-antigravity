@@ -10,6 +10,7 @@ import { getFileFormat } from "./formats.js";
 import { AttachmentReader, MAX_CONTEXT_BYTES, type LoadedFile } from "./reader.js";
 
 export const DEFAULT_ANALYSIS_MODEL = "gemini-4-hydrogen-low";
+export const ANALYSIS_MODEL_CANDIDATES = [DEFAULT_ANALYSIS_MODEL, "gemini-helium-low"] as const;
 export const ANALYSIS_TIMEOUT_MS = 180_000;
 export const MAX_ANALYSIS_CHARS = 64_000;
 export const MAX_INSTRUCTION_CHARS = 32_000;
@@ -199,22 +200,51 @@ export async function executeAnalyzeFile(options: {
   reportProgress();
   const progressTimer = options.onUpdate ? setInterval(reportProgress, 5_000) : undefined;
   progressTimer?.unref();
-  const result = await streamGenerateContent({
-    apiKey: options.apiKey,
-    model,
-    request,
-    maxRequestBytes: MAX_CONTEXT_BYTES,
-    signal,
-    onChunk: (chunk) => collectAnswer(state, chunk, Math.round(performance.now() - requestStarted)),
-    // Keep the shared endpoint policy, but do not add model fallback or replay
-    // completed answers. Only the final attempt contributes to the tool result.
-    onRetry: () => {
-      state = { text: "", limited: false };
-      reportProgress("Retrying analysis request");
-    },
-  }).finally(() => {
+  let result;
+  try {
+    result = await streamGenerateContent({
+      apiKey: options.apiKey,
+      model,
+      request,
+      maxRequestBytes: MAX_CONTEXT_BYTES,
+      signal,
+      onChunk: (chunk) => collectAnswer(state, chunk, Math.round(performance.now() - requestStarted)),
+      // Keep the shared endpoint policy, but do not add model fallback on transient/rate-limit
+      // errors or replay completed answers. Only the final attempt contributes to the tool result.
+      onRetry: () => {
+        state = { text: "", limited: false };
+        reportProgress("Retrying analysis request");
+      },
+    });
+    if (
+      !result.ok &&
+      !result.aborted &&
+      result.status === 404 &&
+      !process.env.ANTIGRAVITY_ANALYSIS_MODEL?.trim()
+    ) {
+      for (const fallbackModel of ANALYSIS_MODEL_CANDIDATES) {
+        if (fallbackModel === model || signal.aborted) continue;
+        state = { text: "", limited: false };
+        reportProgress("Retrying analysis request");
+        result = await streamGenerateContent({
+          apiKey: options.apiKey,
+          model: fallbackModel,
+          request,
+          maxRequestBytes: MAX_CONTEXT_BYTES,
+          signal,
+          onChunk: (chunk) =>
+            collectAnswer(state, chunk, Math.round(performance.now() - requestStarted)),
+          onRetry: () => {
+            state = { text: "", limited: false };
+            reportProgress("Retrying analysis request");
+          },
+        });
+        if (result.ok || result.aborted || result.status !== 404) break;
+      }
+    }
+  } finally {
     if (progressTimer) clearInterval(progressTimer);
-  });
+  }
   checkAbort();
   if (!result.ok) {
     throw new Error(

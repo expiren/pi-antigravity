@@ -346,6 +346,34 @@ try {
 		expect(models).toEqual(Array(3).fill("gemini-4-hydrogen-low"));
 	});
 
+	await check("404 on default model falls back to gemini-helium-low unless env override is set", async () => {
+		const models: string[] = [];
+		globalThis.fetch = async (_input, init) => {
+			const model = JSON.parse(String(init?.body)).model;
+			models.push(model);
+			if (model === "gemini-4-hydrogen-low") return new Response("missing", { status: 404 });
+			return answer("helium fallback result");
+		};
+		const result = await run();
+		expect(result.content).toEqual([{ type: "text", text: "helium fallback result" }]);
+		expect(models).toEqual([
+			"gemini-4-hydrogen-low",
+			"gemini-4-hydrogen-low",
+			"gemini-4-hydrogen-low",
+			"gemini-helium-low",
+		]);
+
+		models.length = 0;
+		process.env.ANTIGRAVITY_ANALYSIS_MODEL = "gemini-3.5-flash-lite";
+		globalThis.fetch = async (_input, init) => {
+			models.push(JSON.parse(String(init?.body)).model);
+			return new Response("missing", { status: 404 });
+		};
+		await expect(run()).rejects.toThrow(/File analysis failed \(404\)/);
+		expect(models).toEqual(Array(3).fill("gemini-3.5-flash-lite"));
+		delete process.env.ANTIGRAVITY_ANALYSIS_MODEL;
+	});
+
 	await check("HTTP/SSE failures are redacted and not returned as analyses", async () => {
 		const token = ["ya29", "dummy-sensitive"].join(".");
 		let requests = 0;

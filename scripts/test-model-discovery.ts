@@ -11,6 +11,8 @@ import {
   clearModelEnumCache,
   costForModelId,
   getAntigravityRequestModelId,
+  getContextWindow,
+  getCurrentAntigravityCatalog,
   getCurrentAntigravityCatalog,
   getMaxOutputTokens,
   getModelEnum,
@@ -639,6 +641,81 @@ assert(
 // Sonar is a separate selectable model (no displayName family match).
 const h4Sonar = hydrogenCatalog.models.find((m) => m.id === "gemini-4-hydrogen-sonar");
 assert(h4Sonar, "sonar is an independent selectable model");
+
+resetAntigravityCatalogForTests();
+
+// ── Gemini Helium: grouping, 512K context window, 64K maxTokens, and top-tier sorting ──
+const heliumCatalog = buildAntigravityCatalog(
+  {
+    "claude-opus-5-5": info("Claude Opus 5.5 (Thinking)", { maxOutputTokens: 128000 }),
+    "gemini-3.1-pro": info("Gemini 3.1 Pro"),
+    "gemini-4-hydrogen-low": info("Gemini 4 Hydrogen (Low)"),
+    "gemini-helium-low": info("Gemini Helium (Low)"),
+    "gemini-helium-medium": info("Gemini Helium (Medium)"),
+    "gemini-helium-high": info("Gemini Helium (High)"),
+    "gemini-helium-xhigh": info("Gemini Helium (XHigh)"),
+  },
+  fallback,
+);
+const helium = heliumCatalog.models.find((m) => m.id === "gemini-helium");
+assert(helium, "helium groups into gemini-helium");
+assert(helium.name === "Gemini Helium (Antigravity)", "helium display name");
+assert(helium.contextWindow === 524288, "helium has 524288 context window");
+assert(helium.maxTokens === 65536, "helium has 65536 maxTokens");
+assert(
+  helium.cost.input === 1.5 &&
+    helium.cost.output === 7.5 &&
+    helium.cost.cacheRead === 0.075 &&
+    helium.cost.cacheWrite === 0,
+  "helium resolves geminiHeliumCost",
+);
+assert(
+  helium.thinkingLevelMap?.low === "low" &&
+    helium.thinkingLevelMap?.medium === "medium" &&
+    helium.thinkingLevelMap?.high === "high" &&
+    helium.thinkingLevelMap?.xhigh === "xhigh",
+  "helium exposes low/medium/high/xhigh thinking levels",
+);
+assert(
+  heliumCatalog.models[0]?.id === "gemini-helium",
+  `helium sorts in top tier ahead of hydrogen and claude, got ${heliumCatalog.models[0]?.id}`,
+);
+assert(
+  heliumCatalog.models.findIndex((m) => m.id === "gemini-helium") <
+    heliumCatalog.models.findIndex((m) => m.id === "gemini-4-hydrogen"),
+  "helium sorts ahead of gemini-4-hydrogen",
+);
+
+// Synthesized helium without helium in fallback still gets 524288 contextWindow & 65536 maxTokens.
+const fallbackWithoutHelium: AntigravityCatalog = {
+  models: fallback.models.filter((m) => m.id !== "gemini-helium"),
+  routing: Object.fromEntries(
+    Object.entries(fallback.routing).filter(([id]) => id !== "gemini-helium"),
+  ),
+};
+const synthesizedHeliumCatalog = buildAntigravityCatalog(
+  {
+    "gemini-helium-low": info("Gemini Helium (Low)"),
+    "gemini-helium-medium": info("Gemini Helium (Medium)"),
+    "gemini-helium-high": info("Gemini Helium (High)"),
+    "gemini-helium-xhigh": info("Gemini Helium (XHigh)"),
+    "claude-opus-5-5": info("Claude Opus 5.5 (Thinking)", { maxOutputTokens: 128000 }),
+  },
+  fallbackWithoutHelium,
+);
+const synthHelium = synthesizedHeliumCatalog.models.find((m) => m.id === "gemini-helium");
+assert(synthHelium?.contextWindow === 524288, "synthesized helium keeps 524288 contextWindow");
+assert(synthHelium?.maxTokens === 65536, "synthesized helium keeps 65536 maxTokens");
+assert(synthHelium?.cost.cacheRead === 0.075, "synthesized helium uses geminiHeliumCost");
+assert(
+  synthesizedHeliumCatalog.models[0]?.id === "gemini-helium",
+  "synthesized helium sorts ahead of claude-opus-5-5",
+);
+assert(getContextWindow("gemini-helium") === 524288, "getContextWindow resolves gemini-helium");
+assert(
+  getContextWindow("gemini-helium", "gemini-helium-xhigh") === 524288,
+  "getContextWindow resolves gemini-helium-xhigh",
+);
 
 resetAntigravityCatalogForTests();
 

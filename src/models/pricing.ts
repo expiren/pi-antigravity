@@ -31,6 +31,12 @@ export const gemini4HydrogenCost: ModelCost = {
   cacheRead: 0.15,
   cacheWrite: 0,
 };
+export const geminiHeliumCost: ModelCost = {
+  input: 1.5,
+  output: 7.5,
+  cacheRead: 0.075,
+  cacheWrite: 0,
+};
 export const gemini38FlashCost: ModelCost = {
   input: 0.75,
   output: 3.75,
@@ -72,6 +78,7 @@ export const gptOssCost: ModelCost = { input: 0.6, output: 2.4, cacheRead: 0.15,
 
 /** First match wins, so specific IDs go first. */
 const STATIC_COST_RULES: Array<[RegExp, ModelCost]> = [
+  [/^gemini-helium/i, geminiHeliumCost],
   [/^gemini-4-hydrogen/i, gemini4HydrogenCost],
   [/^gemini-4-argon/i, gemini4ArgonCost],
   [/^gemini-.*flash-lite/i, geminiFlashLiteCost],

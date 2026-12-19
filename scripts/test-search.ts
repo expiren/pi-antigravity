@@ -396,6 +396,35 @@ async function testSearchRidesSharedTransport() {
       );
     }
 
+    // When default search model 404s, fallback prefers gemini-helium-low before gemini-4-hydrogen-low.
+    const fallbackModels: string[] = [];
+    globalThis.fetch = async (_input, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      fallbackModels.push(body.model);
+      if (body.model === "gemini-3.5-flash-lite") {
+        return new Response("missing", { status: 404 });
+      }
+      return streamOf([
+        sse({
+          response: {
+            candidates: [{ content: { parts: [{ text: "helium search result" }] } }],
+          },
+        }),
+        "data: [DONE]\n\n",
+      ]);
+    };
+    const heliumSearch = await executeAntigravitySearchStream({
+      apiKey: JSON.stringify({ token: "test-token", projectId: "test-project" }),
+      contents: [{ role: "user", parts: [{ text: "q" }] }],
+      tools: [{ google_search: {} }],
+    });
+    assert(heliumSearch.model === "gemini-helium-low", `expected gemini-helium-low fallback, got ${heliumSearch.model}`);
+    assert(
+      fallbackModels[0] === "gemini-3.5-flash-lite" &&
+        fallbackModels[fallbackModels.length - 1] === "gemini-helium-low",
+      `expected fallback from gemini-3.5-flash-lite to gemini-helium-low, got ${fallbackModels.join(",")}`,
+    );
+
     const controller = new AbortController();
     controller.abort();
     globalThis.fetch = async () => {

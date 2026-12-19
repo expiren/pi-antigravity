@@ -14,6 +14,9 @@ import antigravityExtension from "../src/index.js";
 import {
 	ANTIGRAVITY_IMAGE_MODELS,
 	ANTIGRAVITY_MODELS,
+	costForModelId,
+	createPricingResolver,
+	ANTIGRAVITY_MODELS,
 	createPricingResolver,
 	listProviderModels,
 	repriceModel,
@@ -28,6 +31,30 @@ assert.equal(staticCost("claude-sonnet-4-6")?.output, 15);
 assert.equal(staticCost("gemini-3.1-pro")?.input, 2);
 assert.equal(staticCost("gemini-4-argon")?.input, 2);
 assert.equal(staticCost("gpt-oss-120b")?.input, 0.6);
+assert.deepEqual(staticCost("gemini-helium"), {
+	input: 1.5,
+	output: 7.5,
+	cacheRead: 0.075,
+	cacheWrite: 0,
+});
+assert.deepEqual(staticCost("gemini-helium-xhigh"), {
+	input: 1.5,
+	output: 7.5,
+	cacheRead: 0.075,
+	cacheWrite: 0,
+});
+assert.deepEqual(costForModelId("gemini-helium"), {
+	input: 1.5,
+	output: 7.5,
+	cacheRead: 0.075,
+	cacheWrite: 0,
+});
+assert.deepEqual(costForModelId("gemini-helium-xhigh"), {
+	input: 1.5,
+	output: 7.5,
+	cacheRead: 0.075,
+	cacheWrite: 0,
+});
 assert.equal(staticCost("something-unknown"), undefined);
 
 const builtin = { input: 4, output: 40, cacheRead: 0.4, cacheWrite: 0 };

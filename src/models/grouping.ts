@@ -2,7 +2,7 @@ import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { ThinkingEffort } from "../types/enums.js";
 import type { AntigravityRouting, ModelInfoRaw } from "../types/types.js";
 import { costForModelId } from "./pricing.js";
-import { getMaxOutputTokens } from "./models.js";
+import { getContextWindow, getMaxOutputTokens, RUNTIME_MAX_OUTPUT_TOKENS } from "./models.js";
 
 export type AntigravityCatalog = {
   models: ProviderModelConfig[];
@@ -304,10 +304,12 @@ function synthesizeModel(
       ...(supportsImages && template?.inputLimits ? { inputLimits: template.inputLimits } : {}),
       cost: costForModelId(group.publicId) ?? template?.cost ?? ZERO_COST,
       contextWindow:
+        getContextWindow(group.publicId) ??
         asChatModel(template)?.contextWindow ??
         (group.publicId.startsWith("claude-") ? 200000 : 128000),
       maxTokens:
         group.maxOutputTokens ??
+        RUNTIME_MAX_OUTPUT_TOKENS[group.publicId] ??
         asChatModel(template)?.maxTokens ??
         getMaxOutputTokens(group.publicId),
     },
@@ -481,6 +483,7 @@ function comparePublicModels(a: ProviderModelConfig, b: ProviderModelConfig): nu
 
 function modelRank(id: string): [number, number] {
   const version = parseGeminiVersion(id);
+  if (/^gemini-helium\b/i.test(id)) return [0, -5000];
   if (/^gemini-.*flash/i.test(id) && !/pro/i.test(id)) return [0, -version];
   if (/^gemini-\d+-hydrogen(?!-sonar)/i.test(id)) return [0, -version];
   if (id.startsWith("claude-opus")) return [1, 0];

@@ -15,6 +15,9 @@ import { getLastDiagnostics, resetDiagnosticsForTests } from "../src/diagnostics
 import { StopReason, ToolChoice } from "../src/types/enums.js";
 import {
   ANTIGRAVITY_MODELS,
+  ANTIGRAVITY_ROUTING,
+  getContextWindow,
+  getMaxOutputTokens,
   getMaxOutputTokens,
   getAntigravityRequestModelId,
   getFallbackRuntimeModel,
@@ -67,6 +70,13 @@ const routeCases: Array<[string, string | undefined, string]> = [
 	["gemini-4-hydrogen", "medium", "gemini-4-hydrogen-medium"],
 	["gemini-4-hydrogen", "high", "gemini-4-hydrogen-high"],
 	["gemini-4-hydrogen", "xhigh", "gemini-4-hydrogen-xhigh"],
+	["gemini-helium", undefined, "gemini-helium-low"],
+	["gemini-helium", "off", "gemini-helium-low"],
+	["gemini-helium", "minimal", "gemini-helium-low"],
+	["gemini-helium", "low", "gemini-helium-low"],
+	["gemini-helium", "medium", "gemini-helium-medium"],
+	["gemini-helium", "high", "gemini-helium-high"],
+	["gemini-helium", "xhigh", "gemini-helium-xhigh"],
 	["gemini-3.5-flash-lite", undefined, "gemini-3.5-flash-lite"],
 	["gemini-3.5-flash-lite", "off", "gemini-3.5-flash-lite"],
 	["gemini-3.5-flash-lite", "high", "gemini-3.5-flash-lite"],
@@ -87,6 +97,7 @@ for (const [model, effort, expected] of routeCases) {
 const modelIds = new Set(ANTIGRAVITY_MODELS.map((model) => model.id));
 const expectedModels = [
 	"gemini-4-hydrogen",
+	"gemini-helium",
 	"gemini-3.5-flash-lite",
 ];
 assert.equal(
@@ -100,6 +111,7 @@ for (const expected of expectedModels) {
 
 const expectedThinkingLevels: Record<string, string[]> = {
 	"gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+	"gemini-helium": ["low", "medium", "high", "xhigh"],
 	"gemini-3.5-flash-lite": ["high"],
 };
 for (const configuredModel of ANTIGRAVITY_MODELS) {
@@ -837,6 +849,10 @@ assert.equal(getMaxOutputTokens("gpt-oss-120b", "gpt-oss-120b-medium"), 32768);
 assert.equal(getMaxOutputTokens("gemini-4-hydrogen", "gemini-4-hydrogen-high"), 262144);
 assert.equal(getMaxOutputTokens("gemini-4-hydrogen", "gemini-4-hydrogen-xhigh"), 262144);
 assert.equal(getMaxOutputTokens("gemini-4-hydrogen", "gemini-4-hydrogen-sonar"), 65536);
+assert.equal(ANTIGRAVITY_ROUTING["gemini-helium"]?.defaultRequestId, "gemini-helium-high");
+assert.equal(getMaxOutputTokens("gemini-helium", "gemini-helium-high"), 65536);
+assert.equal(getContextWindow("gemini-helium", "gemini-helium-high"), 524288);
+assert.equal(getContextWindow("gemini-helium", "gemini-helium-xhigh"), 524288);
 
 // Test fallback runtime models — all retired targets removed, everything returns undefined
 assert.equal(getFallbackRuntimeModel("gemini-3.8-flash-low"), undefined);
@@ -907,6 +923,22 @@ for (const [reasoning, thinkingBudget, runtime] of [
   const request = buildRequest(flash38Model, dummyContext, "test-proj", { reasoning }, runtime);
   assert.equal(request.request.generationConfig?.thinkingConfig?.thinkingBudget, thinkingBudget);
   assert.equal(request.request.generationConfig?.thinkingConfig?.includeThoughts, true);
+}
+
+const heliumModel = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-helium")! as Model<Api>;
+assert.equal(heliumModel.contextWindow, 524288);
+assert.equal(heliumModel.maxTokens, 65536);
+for (const [reasoning, thinkingBudget, runtime] of [
+  ["off", 0, "gemini-helium-low"],
+  ["low", 1000, "gemini-helium-low"],
+  ["medium", 4000, "gemini-helium-medium"],
+  ["high", -1, "gemini-helium-high"],
+  ["xhigh", -1, "gemini-helium-xhigh"],
+] as const) {
+  const req = buildRequest(heliumModel, dummyContext, "test-proj", { reasoning }, runtime);
+  assert.equal(req.request.generationConfig?.thinkingConfig?.thinkingBudget, thinkingBudget);
+  assert.equal(req.request.generationConfig?.thinkingConfig?.includeThoughts, reasoning !== "off");
+  assert.equal(req.request.generationConfig?.maxOutputTokens, 65536);
 }
 
 const flash37Model = { ...model, id: "gemini-3.7-flash", maxTokens: 65536 };
@@ -1425,6 +1457,10 @@ assert.equal(hydrogenCost?.output, 7.5);
 const flashLiteCost = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-3.5-flash-lite")?.cost;
 assert.equal(flashLiteCost?.input, 0.3);
 assert.equal(flashLiteCost?.output, 2.5);
+const heliumCost = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-helium")?.cost;
+assert.equal(heliumCost?.input, 1.5);
+assert.equal(heliumCost?.output, 7.5);
+assert.equal(heliumCost?.cacheRead, 0.075);
 
 // Wire fingerprint: User-Agent format (pure agy CLI) & platform/arch normalization
 {

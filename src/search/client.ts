@@ -42,6 +42,7 @@ export function resolveSearchModel(customModel?: string): string {
 
 const SEARCH_MODEL_FALLBACKS = [
   "gemini-3.5-flash-lite",
+  "gemini-helium-low",
   "gemini-4-hydrogen-low",
   "gemini-3-flash",
 ];

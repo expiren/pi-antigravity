@@ -3,7 +3,7 @@ import type { AntigravityRouting, ThinkingWire } from "../types/types.js";
 import { ThinkingEffort } from "../types/enums.js";
 import type { AntigravityCatalog } from "./grouping.js";
 import { ANTIGRAVITY_IMAGE_MODELS } from "./image-catalog.js";
-import { gemini4HydrogenCost, geminiFlashLiteCost } from "./pricing.js";
+import { gemini4HydrogenCost, geminiFlashLiteCost, geminiHeliumCost } from "./pricing.js";
 
 export const PROVIDER_ID = "antigravity";
 export const PROVIDER_NAME = "Antigravity";
@@ -11,7 +11,7 @@ export const PROVIDER_NAME = "Antigravity";
 /**
  * Public selectable model IDs -> backend request model IDs by thinking effort.
  *
- * Cold-start offline seeds cover live models (`gemini-4-hydrogen`, `gemini-3.5-flash-lite`);
+ * Cold-start offline seeds cover live models (`gemini-4-hydrogen`, `gemini-helium`, `gemini-3.5-flash-lite`);
  * full live catalog entries are discovered dynamically via `fetchAvailableModels`.
  */
 export const ANTIGRAVITY_ROUTING: Record<string, AntigravityRouting> = {
@@ -25,6 +25,17 @@ export const ANTIGRAVITY_ROUTING: Record<string, AntigravityRouting> = {
       xhigh: "gemini-4-hydrogen-xhigh",
     },
     defaultRequestId: "gemini-4-hydrogen-low",
+  },
+  "gemini-helium": {
+    off: "gemini-helium-low",
+    routing: {
+      minimal: "gemini-helium-low",
+      low: "gemini-helium-low",
+      medium: "gemini-helium-medium",
+      high: "gemini-helium-high",
+      xhigh: "gemini-helium-xhigh",
+    },
+    defaultRequestId: "gemini-helium-high",
   },
   "gemini-3.5-flash-lite": {
     off: "gemini-3.5-flash-lite",
@@ -57,6 +68,12 @@ export const RUNTIME_MAX_OUTPUT_TOKENS: Record<string, number> = {
   "gemini-4-hydrogen-tiered-high": 262144,
   "gemini-4-hydrogen-tiered-xhigh": 262144,
   "gemini-4-hydrogen-sonar": 65536,
+  // Gemini Helium
+  "gemini-helium": 65536,
+  "gemini-helium-low": 65536,
+  "gemini-helium-medium": 65536,
+  "gemini-helium-high": 65536,
+  "gemini-helium-xhigh": 65536,
   "gemini-3.7-flash": 65536,
   "gemini-3.7-flash-tiered": 65536,
   // Retain rollout-era IDs for compatibility with pinned runtime overrides.
@@ -86,6 +103,21 @@ export const RUNTIME_MAX_OUTPUT_TOKENS: Record<string, number> = {
   "gpt-oss-120b": 32768,
   "gpt-oss-120b-medium": 32768,
 };
+
+export const RUNTIME_CONTEXT_WINDOWS: Record<string, number> = {
+  "gemini-helium": 524288,
+  "gemini-helium-low": 524288,
+  "gemini-helium-medium": 524288,
+  "gemini-helium-high": 524288,
+  "gemini-helium-xhigh": 524288,
+};
+
+export function getContextWindow(modelId: string, runtimeModel?: string): number | undefined {
+  if (runtimeModel && RUNTIME_CONTEXT_WINDOWS[runtimeModel] !== undefined) {
+    return RUNTIME_CONTEXT_WINDOWS[runtimeModel];
+  }
+  return RUNTIME_CONTEXT_WINDOWS[modelId];
+}
 
 const discoveredMaxOutputTokensCache = new Map<string, number>();
 
@@ -191,6 +223,17 @@ export const ANTIGRAVITY_MODELS: ProviderModelConfig[] = [
     cost: gemini4HydrogenCost,
     contextWindow: 1048576,
     maxTokens: 262144,
+  },
+  {
+    id: "gemini-helium",
+    name: "Gemini Helium (Antigravity)",
+    reasoning: true,
+    thinkingLevelMap: thinkingLevelMaps.lowMediumHighXhigh,
+    input: ["text", "image"],
+    inputLimits: geminiInputLimits,
+    cost: geminiHeliumCost,
+    contextWindow: 524288,
+    maxTokens: 65536,
   },
   {
     id: "gemini-3.5-flash-lite",
