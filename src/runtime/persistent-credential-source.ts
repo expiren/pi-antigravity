@@ -101,6 +101,7 @@ export class PersistentCredentialSource implements CredentialSource {
   private selection?: HealthSelection;
   private stickyHops = 0;
   private rolloverEligible = false;
+  private hopLimitHit?: { used: number; max: number };
 
   constructor(
     private model: string,
@@ -394,6 +395,10 @@ export class PersistentCredentialSource implements CredentialSource {
     return this.accountId;
   }
 
+  stickyHopLimitReached(): { used: number; max: number } | undefined {
+    return this.hopLimitHit;
+  }
+
   async rotate(excluded: ReadonlySet<string>): Promise<AntigravityApiKey | undefined> {
     const mode = this.resolveRuntimeMode(this.accountId);
     if (mode === "pool") return this.select(excluded);
@@ -412,6 +417,7 @@ export class PersistentCredentialSource implements CredentialSource {
   }
 
   async failed(observation: CredentialFailure): Promise<boolean> {
+    this.hopLimitHit = undefined;
     if (!this.scope || !this.accountId) {
       this.rolloverEligible = false;
       return false;
@@ -462,13 +468,20 @@ export class PersistentCredentialSource implements CredentialSource {
     const isQuotaFailure =
       failure.status === "hard_quota" ||
       isBareQuotaExhaustedError(failure, observation.body);
+    const maxHops = this.effectiveMaxHops();
+    const rolloverFailure =
+      mode === "sticky-failover" &&
+      isStickyRolloverFailure(failure, {
+        rolloverOnQuota: this.rolloverOnQuota,
+        rolloverOnTransient429: this.rolloverOnTransient429,
+        rawBody: observation.body,
+      });
+    if (rolloverFailure && this.stickyHops >= maxHops) {
+      this.hopLimitHit = { used: this.stickyHops, max: maxHops };
+    }
     const eligible =
       mode === "sticky-failover"
-        ? isStickyRolloverFailure(failure, {
-            rolloverOnQuota: this.rolloverOnQuota,
-            rolloverOnTransient429: this.rolloverOnTransient429,
-            rawBody: observation.body,
-          }) && this.stickyHops < this.effectiveMaxHops()
+        ? rolloverFailure && this.stickyHops < maxHops
         : isQuotaFailure
           ? this.rolloverOnQuota
           : failure.reason === "account_ineligible" || failure.status !== "auth_error";

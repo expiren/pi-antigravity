@@ -28,6 +28,10 @@ import {
   IMAGE_ACCOUNT_ROUTING_MODES,
   MAX_STICKY_HOPS_MAX,
   MAX_STICKY_HOPS_MIN,
+  STREAM_MAX_ACCOUNT_CHANGES_MAX,
+  STREAM_MAX_ACCOUNT_CHANGES_MIN,
+  activeStreamMaxAccountChangesEnvVar,
+  loadAntigravitySettings,
   activeMaxStickyHopsEnvVar,
   activeRoutingEnvVar,
   listAccountRoutingOverrides,
@@ -35,9 +39,11 @@ import {
   resolveAccountRouting,
   resolveImageSettings,
   resolveMaxStickyHops,
+  resolveStreamMaxAccountChanges,
   setAccountRoutingOverride,
   setGlobalAccountRouting,
   setMaxStickyHops,
+  setStreamMaxAccountChanges,
   updateImageSettings,
   type AccountRoutingMode,
   type AccountRoutingSource,
@@ -93,6 +99,7 @@ export type DoctorSnapshot = {
   routingSource?: AccountRoutingSource;
   routingGlobalMode?: AccountRoutingMode;
   routingMaxStickyHops?: number;
+  routingStreamMaxAccountChanges?: number;
   routingOverrides?: string[];
   imageSettingsSummary?: string;
   enabledTools: string[];
@@ -193,6 +200,7 @@ export function buildDoctorSnapshot(
   const selectedAccount = d.healthSelection?.selectedAccount ?? "none";
   const resolvedRouting = resolveAccountRouting(active?.accountId);
   const routingMaxStickyHops = resolveMaxStickyHops();
+  const routingStreamMaxAccountChanges = resolveStreamMaxAccountChanges();
   const routingOverrides = Object.entries(listAccountRoutingOverrides()).map(([id, mode]) => {
     const matched = store.accounts[id];
     const maskedLabel =
@@ -214,6 +222,7 @@ export function buildDoctorSnapshot(
     routingSource: resolvedRouting.source,
     routingGlobalMode: resolvedRouting.globalMode,
     routingMaxStickyHops,
+    routingStreamMaxAccountChanges,
     routingOverrides,
     imageSettingsSummary,
     enabledTools,
@@ -258,6 +267,7 @@ export function formatDoctorReport(snapshot: DoctorSnapshot): string {
     `routingSource=${snapshot.routingSource ?? "default"}`,
     `routingGlobalMode=${snapshot.routingGlobalMode ?? DEFAULT_ACCOUNT_ROUTING}`,
     `maxStickyHops=${snapshot.routingMaxStickyHops ?? resolveMaxStickyHops()}`,
+    `streamMaxAccountChanges=${snapshot.routingStreamMaxAccountChanges ?? resolveStreamMaxAccountChanges()}`,
     `routingOverrides=${snapshot.routingOverrides?.length ?? 0}${
       snapshot.routingOverrides?.length ? ` (${snapshot.routingOverrides.join(",")})` : ""
     }`,
@@ -526,9 +536,9 @@ export function formatDoctorTab(
   const overrides = snapshot.routingOverrides ?? [];
   const routingSummary = `${snapshot.routingMode ?? DEFAULT_ACCOUNT_ROUTING} (${
     snapshot.routingSource ?? "default"
-  }), maxStickyHops=${snapshot.routingMaxStickyHops ?? resolveMaxStickyHops()}, overrides=${
-    overrides.length
-  }${overrides.length > 0 ? ` (${overrides.join(", ")})` : ""}`;
+  }), maxStickyHops=${snapshot.routingMaxStickyHops ?? resolveMaxStickyHops()}, streamMaxAccountChanges=${
+    snapshot.routingStreamMaxAccountChanges ?? resolveStreamMaxAccountChanges()
+  }, overrides=${overrides.length}${overrides.length > 0 ? ` (${overrides.join(", ")})` : ""}`;
 
   const rows: [string, string, boolean?][] = [
     ["Provider", `${snapshot.provider} (native-streamSimple)`],
@@ -574,6 +584,7 @@ export function formatDoctorTab(
 export type SettingsRowId =
   | "chatRoutingMode"
   | "maxStickyHops"
+  | "streamMaxAccountChanges"
   | "imageAccountRouting"
   | "imageSwitchOnQuota"
   | "imageRetriesPerAccount"
@@ -621,6 +632,15 @@ export function buildSettingsRows(): SettingsRowItem[] {
   const routingEnv = activeRoutingEnvVar();
   const hops = resolveMaxStickyHops();
   const hopsEnv = activeMaxStickyHopsEnvVar();
+  const streamChanges = resolveStreamMaxAccountChanges();
+  const streamChangesEnv = activeStreamMaxAccountChangesEnvVar();
+  let savedStreamChanges: number | undefined;
+  try {
+    const raw = loadAntigravitySettings().streamMaxAccountChanges;
+    savedStreamChanges = typeof raw === "number" ? raw : undefined;
+  } catch {
+    savedStreamChanges = undefined;
+  }
   const image = resolveImageSettings();
   const imageAcct = resolveImageAccountSettingLabel();
 
@@ -638,6 +658,17 @@ export function buildSettingsRows(): SettingsRowItem[] {
       label: "Chat max account switches",
       value: String(hops),
       ...(hopsEnv ? { note: `(env: ${hopsEnv.name})` } : {}),
+    },
+    {
+      id: "streamMaxAccountChanges",
+      section: "Chat Routing",
+      label: "Stream max account changes",
+      value: String(streamChanges),
+      ...(streamChangesEnv
+        ? { note: `(env: ${streamChangesEnv.name}=${streamChanges})` }
+        : savedStreamChanges === undefined
+          ? { note: "(auto)" }
+          : {}),
     },
     {
       id: "imageAccountRouting",
@@ -1493,6 +1524,22 @@ export class AntigravityDashboardComponent {
               tone: "warning",
             }
           : { text: `✓ Chat max account switches set to ${next}`, tone: "success" };
+      } else if (target.id === "streamMaxAccountChanges") {
+        const current = resolveStreamMaxAccountChanges();
+        const next =
+          action === "inc"
+            ? Math.min(STREAM_MAX_ACCOUNT_CHANGES_MAX, current + 1)
+            : action === "dec"
+              ? Math.max(STREAM_MAX_ACCOUNT_CHANGES_MIN, current - 1)
+              : (current + 1) % (STREAM_MAX_ACCOUNT_CHANGES_MAX + 1);
+        setStreamMaxAccountChanges(next);
+        const envInfo = activeStreamMaxAccountChangesEnvVar();
+        this.statusToast = envInfo
+          ? {
+              text: `✓ Saved streamMaxAccountChanges=${next} (${envInfo.name} takes precedence until unset)`,
+              tone: "warning",
+            }
+          : { text: `✓ Stream max account changes set to ${next}`, tone: "success" };
       } else if (target.id === "imageAccountRouting") {
         const current = resolveImageSettings().imageAccountRouting;
         const delta: 1 | -1 = action === "dec" ? -1 : 1;

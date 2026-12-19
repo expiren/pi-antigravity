@@ -5,6 +5,15 @@ import type { HealthRecord, HealthScope, HealthState } from "./types.js";
 
 export const RESERVATION_MS = 30 * 60_000;
 export const RECENT_SUCCESS_MS = 24 * 60 * 60_000;
+const REASONING_VARIANT_SUFFIX = /-(?:extra-low|extra-high|thinking|xhigh|minimal|medium|high|low)$/i;
+
+function quotaFamilyModel(model: string): string {
+  const normalized = model.trim().toLowerCase();
+  const withoutLevel = normalized.replace(REASONING_VARIANT_SUFFIX, "");
+  return withoutLevel.endsWith("-tiered")
+    ? withoutLevel.slice(0, -"-tiered".length)
+    : withoutLevel;
+}
 
 export function scopeFor(account: StoredAccount, model: string): HealthScope {
   return healthScope(
@@ -22,7 +31,9 @@ export function blockingRecord(
   return Object.values(state.records)
     .filter(
       (record) =>
-        record.model === scope.model &&
+        (record.model === scope.model ||
+          (record.status === "hard_quota" &&
+            quotaFamilyModel(record.model) === quotaFamilyModel(scope.model))) &&
         record.projectId === scope.projectId &&
         (record.accountId === scope.accountId || record.projectWide === true) &&
         record.cooldownUntil > now,

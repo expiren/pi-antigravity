@@ -48,7 +48,7 @@ import {
   isTransientLicenseError,
 } from "../src/health/classification.js";
 import { healthScope } from "../src/health/scope.js";
-import { HealthPoolError } from "../src/health/selection.js";
+import { blockingRecord, HealthPoolError, selectAccount } from "../src/health/selection.js";
 import { HealthStore } from "../src/health/store.js";
 import { getModelEnum, getThinkingConfig } from "../src/models/models.js";
 import {
@@ -60,9 +60,11 @@ import {
   resolveAccountRoutingMode,
   resolveImageSettings,
   resolveMaxStickyHops,
+  resolveStreamMaxAccountChanges,
   setAccountRoutingOverride,
   setGlobalAccountRouting,
   setMaxStickyHops,
+  setStreamMaxAccountChanges,
   updateImageSettings,
 } from "../src/runtime/index.js";
 import { loadAntigravitySettings } from "../src/settings.js";
@@ -1142,6 +1144,8 @@ describe("accountRouting modes and sticky-failover rollover", () => {
   const prevNoAgyRouting = process.env.NOAGY_ACCOUNT_ROUTING;
   const prevMaxHops = process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
   const prevNoAgyMaxHops = process.env.NOAGY_MAX_STICKY_HOPS;
+  const prevStreamMaxChanges = process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES;
+  const prevNoAgyStreamMaxChanges = process.env.NOAGY_STREAM_MAX_ACCOUNT_CHANGES;
   const prevProjectId = process.env.ANTIGRAVITY_PROJECT_ID;
   const prevNoAgyProjectId = process.env.NOAGY_PROJECT_ID;
   const prevBaseUrl = process.env.ANTIGRAVITY_BASE_URL;
@@ -1171,6 +1175,8 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     delete process.env.NOAGY_ACCOUNT_ROUTING;
     delete process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
     delete process.env.NOAGY_MAX_STICKY_HOPS;
+    delete process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES;
+    delete process.env.NOAGY_STREAM_MAX_ACCOUNT_CHANGES;
 
     const accounts = Object.fromEntries(
       specs.map((spec, idx) => [
@@ -1240,6 +1246,10 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     else process.env.NOAGY_PROJECT_ID = prevNoAgyProjectId;
     if (prevBaseUrl === undefined) delete process.env.ANTIGRAVITY_BASE_URL;
     else process.env.ANTIGRAVITY_BASE_URL = prevBaseUrl;
+    if (prevStreamMaxChanges === undefined) delete process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES;
+    else process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES = prevStreamMaxChanges;
+    if (prevNoAgyStreamMaxChanges === undefined) delete process.env.NOAGY_STREAM_MAX_ACCOUNT_CHANGES;
+    else process.env.NOAGY_STREAM_MAX_ACCOUNT_CHANGES = prevNoAgyStreamMaxChanges;
     while (tempDirs.length > 0) {
       rmSync(tempDirs.pop()!, { recursive: true, force: true });
     }
@@ -1275,7 +1285,7 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "4";
     expect(resolveMaxStickyHops()).toBe(4);
     process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "99";
-    expect(resolveMaxStickyHops()).toBe(20);
+    expect(resolveMaxStickyHops()).toBe(50);
     process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "0";
     expect(resolveMaxStickyHops()).toBe(0);
     process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "bad";
@@ -1285,11 +1295,45 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     expect(resolveMaxStickyHops()).toBe(7);
     expect(setMaxStickyHops(-3)).toBe(0);
     expect(resolveMaxStickyHops()).toBe(0);
-    expect(setMaxStickyHops(99)).toBe(20);
-    expect(resolveMaxStickyHops()).toBe(20);
+    expect(setMaxStickyHops(99)).toBe(50);
+    expect(resolveMaxStickyHops()).toBe(50);
     process.env.ANTIGRAVITY_MAX_STICKY_HOPS = "3";
     expect(resolveMaxStickyHops()).toBe(3);
     delete process.env.ANTIGRAVITY_MAX_STICKY_HOPS;
+    // streamMaxAccountChanges precedence: env -> saved -> max(3, resolveMaxStickyHops()), bounded 0..50.
+    expect(setMaxStickyHops(2)).toBe(2);
+    expect(resolveStreamMaxAccountChanges()).toBe(3);
+    expect(setMaxStickyHops(10)).toBe(10);
+    expect(resolveStreamMaxAccountChanges()).toBe(10);
+    expect(setMaxStickyHops(20)).toBe(20);
+    expect(loadAntigravitySettings().maxStickyHops).toBe(20);
+    expect(resolveStreamMaxAccountChanges()).toBe(20);
+    expect(setStreamMaxAccountChanges(7)).toBe(7);
+    expect(resolveStreamMaxAccountChanges()).toBe(7);
+    expect(setStreamMaxAccountChanges(20)).toBe(20);
+    expect(loadAntigravitySettings().streamMaxAccountChanges).toBe(20);
+    expect(resolveStreamMaxAccountChanges()).toBe(20);
+    expect(setStreamMaxAccountChanges(-3)).toBe(0);
+    expect(resolveStreamMaxAccountChanges()).toBe(0);
+    expect(setStreamMaxAccountChanges(99)).toBe(50);
+    expect(resolveStreamMaxAccountChanges()).toBe(50);
+    process.env.NOAGY_STREAM_MAX_ACCOUNT_CHANGES = "6";
+    expect(resolveStreamMaxAccountChanges()).toBe(6);
+    process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES = "4";
+    expect(resolveStreamMaxAccountChanges()).toBe(4);
+    process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES = "99";
+    expect(resolveStreamMaxAccountChanges()).toBe(50);
+    process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES = "0";
+    expect(resolveStreamMaxAccountChanges()).toBe(0);
+    process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES = "bad";
+    expect(resolveStreamMaxAccountChanges()).toBe(3);
+    delete process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES;
+    delete process.env.NOAGY_STREAM_MAX_ACCOUNT_CHANGES;
+    expect(setStreamMaxAccountChanges(undefined)).toBe(20);
+    expect(resolveStreamMaxAccountChanges()).toBe(20);
+    resetRuntimeSettings();
+    expect(resolveMaxStickyHops()).toBe(2);
+    expect(resolveStreamMaxAccountChanges()).toBe(3);
 
     expect(resolveImageSettings()).toEqual({
       imageAccountRouting: "sticky-separate",
@@ -2026,15 +2070,16 @@ describe("accountRouting modes and sticky-failover rollover", () => {
     component.handleInput("4");
     const doctorTabOut = component.render(120).join("\n");
     expect(doctorTabOut).toContain("Routing");
-    expect(doctorTabOut).toContain("active-only (account), maxStickyHops=2, overrides=2");
+    expect(doctorTabOut).toContain("active-only (account), maxStickyHops=2, streamMaxAccountChanges=3, overrides=2");
     expect(doctorTabOut).not.toContain("alice@example.com");
     expect(doctorTabOut).not.toContain("bob@example.com");
     const docSnapshot = buildDoctorSnapshot();
-    expect(formatDoctorTab(docSnapshot)).toContain("active-only (account), maxStickyHops=2, overrides=2");
+    expect(formatDoctorTab(docSnapshot)).toContain("active-only (account), maxStickyHops=2, streamMaxAccountChanges=3, overrides=2");
     const docReport = formatDoctorReport(docSnapshot);
     expect(docReport).toContain("routingMode=active-only");
     expect(docReport).toContain("routingSource=account");
     expect(docReport).toContain("maxStickyHops=2");
+    expect(docReport).toContain("streamMaxAccountChanges=3");
     expect(docReport).toContain("routingOverrides=2");
     expect(docReport).not.toContain("alice@example.com");
 
@@ -3139,4 +3184,287 @@ describe("accountRouting modes and sticky-failover rollover", () => {
       resetDiagnosticsForTests();
     }
   }, 15_000);
+
+  it("sticky-failover rotates past 3+ exhausted accounts with maxStickyHops=10, reports hop-limit exhaustion clearly, and shares hard_quota across reasoning variants", async () => {
+    const now = Date.UTC(2026, 9, 25, 12);
+    const origFetch = globalThis.fetch;
+    const hardQuotaBody = "Individual quota reached. Resets in 3h.";
+    const sseOk = (text = "ok") =>
+      new Response(
+        `data: ${JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text }] }, finishReason: "STOP" }],
+          },
+        })}\n\ndata: [DONE]\n\n`,
+        { status: 200 },
+      );
+
+    try {
+      // 1. maxStickyHops=10 with unset streamMaxAccountChanges (auto=10) rotates past 5 exhausted accounts to #6.
+      const specs = Array.from({ length: 8 }, (_, i) => ({
+        id: `acct${i + 1}@example.com`,
+        access: `tok-${i + 1}`,
+        refresh: `ref-${i + 1}`,
+        projectId: `proj-${i + 1}`,
+      }));
+      const dirAuto = seedAccountsStore(specs, "acct1@example.com");
+      setGlobalAccountRouting("sticky-failover");
+      setMaxStickyHops(10);
+      setStreamMaxAccountChanges(undefined);
+      expect(resolveStreamMaxAccountChanges()).toBe(10);
+
+      const seenAuto: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const tok = (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+        seenAuto.push(tok);
+        if (seenAuto.length <= 5) return new Response(hardQuotaBody, { status: 429 });
+        return sseOk("acct6-ok");
+      };
+      const storeAuto = new HealthStore(join(dirAuto, "antigravity-account-health.json"), {
+        now: () => now,
+      });
+      const srcAuto = new PersistentCredentialSource("gemini-helium-xhigh", storeAuto, () => now);
+      const evAuto = [];
+      for await (const e of streamAntigravity(
+        {
+          id: "gemini-helium",
+          name: "Gemini Helium (Antigravity)",
+          provider: "antigravity",
+          api: "antigravity-api",
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 524288,
+          maxTokens: 262144,
+        } as Model<Api>,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: srcAuto, reasoning: "xhigh" },
+      )) {
+        evAuto.push(e);
+      }
+      expect(evAuto.at(-1)?.type).toBe("done");
+      expect(seenAuto).toEqual(["tok-1", "tok-2", "tok-3", "tok-4", "tok-5", "tok-6"]);
+      expect(loadAccountStore().activeAccountId).toBe("acct6@example.com");
+
+      // 2. maxStickyHops=10 with explicit streamMaxAccountChanges=10 rotates past 6 exhausted accounts to #7.
+      const dirExplicit = seedAccountsStore(specs, "acct1@example.com");
+      setGlobalAccountRouting("sticky-failover");
+      setMaxStickyHops(10);
+      setStreamMaxAccountChanges(10);
+      const seenExplicit: string[] = [];
+      globalThis.fetch = async (_input, init) => {
+        const tok = (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+        seenExplicit.push(tok);
+        if (seenExplicit.length <= 6) return new Response(hardQuotaBody, { status: 429 });
+        return sseOk("acct7-ok");
+      };
+      const storeExplicit = new HealthStore(join(dirExplicit, "antigravity-account-health.json"), {
+        now: () => now,
+      });
+      const srcExplicit = new PersistentCredentialSource(
+        "gemini-helium-xhigh",
+        storeExplicit,
+        () => now,
+      );
+      const evExplicit = [];
+      for await (const e of streamAntigravity(
+        {
+          id: "gemini-helium",
+          name: "Gemini Helium (Antigravity)",
+          provider: "antigravity",
+          api: "antigravity-api",
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 524288,
+          maxTokens: 262144,
+        } as Model<Api>,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: srcExplicit, reasoning: "xhigh" },
+      )) {
+        evExplicit.push(e);
+      }
+      expect(evExplicit.at(-1)?.type).toBe("done");
+      expect(seenExplicit).toEqual(["tok-1", "tok-2", "tok-3", "tok-4", "tok-5", "tok-6", "tok-7"]);
+      expect(loadAccountStore().activeAccountId).toBe("acct7@example.com");
+
+      // 3. Hop-limit exhaustion emits clear diagnostic in sticky-failover while active-only keeps direct error.
+      const dirHop = seedAccountsStore(specs.slice(0, 4), "acct1@example.com");
+      setGlobalAccountRouting("sticky-failover");
+      setMaxStickyHops(2);
+      setStreamMaxAccountChanges(undefined);
+      globalThis.fetch = async () => new Response(hardQuotaBody, { status: 429 });
+      const storeHop = new HealthStore(join(dirHop, "antigravity-account-health.json"), {
+        now: () => now,
+      });
+      const srcHop = new PersistentCredentialSource("gemini-4-hydrogen-low", storeHop, () => now);
+      const evHop = [];
+      for await (const e of streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: srcHop },
+      )) {
+        evHop.push(e);
+      }
+      const lastHop = evHop.at(-1);
+      expect(lastHop?.type).toBe("error");
+      if (lastHop?.type === "error") {
+        expect(lastHop.error.errorMessage).toContain("sticky-hop limit reached (2/2 hops)");
+        expect(lastHop.error.errorMessage).toContain("maxStickyHops / streamMaxAccountChanges");
+      }
+
+      const dirActive = seedAccountsStore(specs.slice(0, 2), "acct1@example.com");
+      setGlobalAccountRouting("active-only");
+      const storeActive = new HealthStore(join(dirActive, "antigravity-account-health.json"), {
+        now: () => now,
+      });
+      const srcActive = new PersistentCredentialSource(
+        "gemini-4-hydrogen-low",
+        storeActive,
+        () => now,
+      );
+      const evActive = [];
+      for await (const e of streamAntigravity(
+        testModel,
+        { messages: [{ role: "user", content: "hi", timestamp: now }] } as Context,
+        { credentialSource: srcActive },
+      )) {
+        evActive.push(e);
+      }
+      const lastActive = evActive.at(-1);
+      expect(lastActive?.type).toBe("error");
+      if (lastActive?.type === "error") {
+        expect(lastActive.error.errorMessage).toContain("Quota reached");
+        expect(lastActive.error.errorMessage).not.toContain("sticky-hop limit reached");
+      }
+
+      // 4. Shared hard_quota across sibling reasoning variants without cross-family or non-hard-quota leakage.
+      const dirVariant = seedAccountsStore(specs.slice(0, 2), "acct1@example.com");
+      setGlobalAccountRouting("sticky-failover");
+      const storeVar = new HealthStore(join(dirVariant, "antigravity-account-health.json"), {
+        now: () => now,
+      });
+      const srcHeliumMed = new PersistentCredentialSource(
+        "gemini-helium-medium",
+        storeVar,
+        () => now,
+      );
+      await srcHeliumMed.current();
+      await srcHeliumMed.failed({
+        runtimeModel: "gemini-helium-medium",
+        projectId: "proj-1",
+        status: 429,
+        body: hardQuotaBody,
+      });
+      const snapVar = storeVar.snapshot();
+      expect(
+        blockingRecord(snapVar, healthScope("acct1@example.com", "proj-1", "gemini-helium-xhigh"), now)?.status,
+      ).toBe("hard_quota");
+      expect(
+        blockingRecord(snapVar, healthScope("acct1@example.com", "proj-1", "gemini-helium-low"), now)?.status,
+      ).toBe("hard_quota");
+      expect(
+        blockingRecord(snapVar, healthScope("acct1@example.com", "proj-1", "gemini-4-hydrogen-xhigh"), now),
+      ).toBeUndefined();
+      expect(
+        blockingRecord(snapVar, healthScope("acct1@example.com", "proj-1", "claude-opus-4-6-thinking"), now),
+      ).toBeUndefined();
+      expect(
+        blockingRecord(snapVar, healthScope("acct1@example.com", "proj-1", "gemini-nano-banana-3"), now),
+      ).toBeUndefined();
+      expect(
+        blockingRecord(snapVar, healthScope("acct2@example.com", "proj-2", "gemini-helium-xhigh"), now),
+      ).toBeUndefined();
+      // Different projectId on same account does not block.
+      expect(
+        blockingRecord(snapVar, healthScope("acct1@example.com", "proj-other", "gemini-helium-xhigh"), now),
+      ).toBeUndefined();
+
+      // Transient 429 and auth_error stay variant-scoped.
+      const srcHydMed = new PersistentCredentialSource(
+        "gemini-4-hydrogen-medium",
+        storeVar,
+        () => now,
+      );
+      await srcHydMed.current();
+      await srcHydMed.failed({
+        runtimeModel: "gemini-4-hydrogen-medium",
+        projectId: "proj-1",
+        status: 429,
+        body: "RESOURCE_EXHAUSTED",
+      });
+      expect(
+        blockingRecord(
+          storeVar.snapshot(),
+          healthScope("acct1@example.com", "proj-1", "gemini-4-hydrogen-high"),
+          now,
+        ),
+      ).toBeUndefined();
+      await srcHydMed.failed({
+        runtimeModel: "gemini-4-hydrogen-medium",
+        projectId: "proj-1",
+        status: 403,
+        body: "Permission denied",
+      });
+      expect(
+        blockingRecord(
+          storeVar.snapshot(),
+          healthScope("acct1@example.com", "proj-1", "gemini-4-hydrogen-high"),
+          now,
+        ),
+      ).toBeUndefined();
+
+      // Hard quota on gemini-4-hydrogen-medium blocks tiered/high variants but not separate sonar pool.
+      await srcHydMed.failed({
+        runtimeModel: "gemini-4-hydrogen-medium",
+        projectId: "proj-1",
+        status: 429,
+        body: hardQuotaBody,
+      });
+      expect(
+        blockingRecord(
+          storeVar.snapshot(),
+          healthScope("acct1@example.com", "proj-1", "gemini-4-hydrogen-tiered-high"),
+          now,
+        )?.status,
+      ).toBe("hard_quota");
+      expect(
+        blockingRecord(
+          storeVar.snapshot(),
+          healthScope("acct1@example.com", "proj-1", "gemini-4-hydrogen-sonar"),
+          now,
+        ),
+      ).toBeUndefined();
+
+      // selectAccount rolls over acct1 -> acct2 for gemini-helium-xhigh via sibling hard_quota.
+      const accounts = Object.values(loadAccountStore(true).accounts);
+      const picked = selectAccount({
+        state: structuredClone(storeVar.snapshot()),
+        accounts,
+        activeAccountId: "acct1@example.com",
+        model: "gemini-helium-xhigh",
+        excluded: new Set(),
+        excludedTokens: new Set(),
+        reservationId: "variant-check",
+        now,
+        singleAccountOnly: false,
+        skipReservations: true,
+      });
+      expect(picked instanceof HealthPoolError).toBe(false);
+      if (!(picked instanceof HealthPoolError)) {
+        expect(picked.account.accountId).toBe("acct2@example.com");
+      }
+
+      // PersistentCredentialSource on gemini-helium-xhigh pre-rollovers away from acct1 to acct2.
+      const srcHeliumXhigh = new PersistentCredentialSource(
+        "gemini-helium-xhigh",
+        storeVar,
+        () => now,
+      );
+      expect((await srcHeliumXhigh.current()).token).toBe("tok-2");
+    } finally {
+      globalThis.fetch = origFetch;
+      resetDiagnosticsForTests();
+    }
+  }, 45_000);
 });

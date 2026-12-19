@@ -60,7 +60,7 @@ import {
 	PROVIDER_ID,
 } from "../models/models.js";
 import { costForModelId, repriceModel, type PricingResolver } from "../models/pricing.js";
-import { resolveAccountRoutingMode } from "../settings.js";
+import { resolveAccountRoutingMode, resolveStreamMaxAccountChanges } from "../settings.js";
 import { redactSecrets, safeError } from "../utils/security.js";
 import {
 	ANTIGRAVITY_API,
@@ -1458,7 +1458,7 @@ export function streamFirstContentTimeoutMs(): number {
 }
 
 export function streamMaxAccountChanges(): number {
-	return envTimeoutMs("STREAM_MAX_ACCOUNT_CHANGES", 3);
+	return resolveStreamMaxAccountChanges();
 }
 
 /** Maximum consecutive transient-429 rotations before aborting, from ANTIGRAVITY_STREAM_MAX_TRANSIENT_ROTATIONS. */
@@ -2237,6 +2237,20 @@ export function streamAntigravity(
 								projectId,
 								timeout: true,
 							})) ?? true;
+					}
+					if (
+						!opts.signal?.aborted &&
+						output.content.length === 0 &&
+						!retryAccount &&
+						error instanceof RecoverableStreamError
+					) {
+						const hopLimit = credentialSource?.stickyHopLimitReached?.();
+						if (hopLimit) {
+							throw new Error(
+								`${safeError(error)} Recovery exhausted: per-request sticky-hop limit reached (${hopLimit.used}/${hopLimit.max} hops). Next: raise maxStickyHops / streamMaxAccountChanges in /antigravity Settings, retry later, or switch models.`,
+								{ cause: rawError },
+							);
+						}
 					}
 					if (
 						opts.signal?.aborted ||

@@ -17,6 +17,7 @@ export class AccountCredentialSource implements CredentialSource {
   private readonly triedIds = new Set<string>();
   private stickyHops = 0;
   private rolloverEligible = false;
+  private hopLimitHit?: { used: number; max: number };
 
   constructor(
     private readonly apiKeyGetter?: () => Promise<string | undefined> | string | undefined,
@@ -30,6 +31,7 @@ export class AccountCredentialSource implements CredentialSource {
         current: () => source.current(),
         failed: (observation) => source.failed(observation),
         rotate: (excluded) => source.rotate(excluded),
+        stickyHopLimitReached: () => source.stickyHopLimitReached?.(),
       };
     }
     return new PersistentCredentialSource(runtimeModel);
@@ -88,6 +90,7 @@ export class AccountCredentialSource implements CredentialSource {
   }
 
   async failed(observation: CredentialFailure): Promise<boolean> {
+    this.hopLimitHit = undefined;
     const mode = resolveAccountRoutingMode(this.activeAccountId ?? this.resolveCurrentActiveId());
     if (mode === "active-only") {
       this.rolloverEligible = false;
@@ -99,16 +102,24 @@ export class AccountCredentialSource implements CredentialSource {
       if (failure.reason === "account_ineligible") return true;
       return failure.status !== "auth_error";
     }
-    const eligible =
+    const rolloverFailure =
       !failure.global &&
       (failure.status === "hard_quota" ||
         (failure.status === "auth_error" &&
           (failure.reason === "account_ineligible" ||
             failure.reason === "authentication_required" ||
-            failure.reason === "authorization_denied"))) &&
-      this.stickyHops < resolveMaxStickyHops();
+            failure.reason === "authorization_denied")));
+    const maxHops = resolveMaxStickyHops();
+    if (rolloverFailure && this.stickyHops >= maxHops) {
+      this.hopLimitHit = { used: this.stickyHops, max: maxHops };
+    }
+    const eligible = rolloverFailure && this.stickyHops < maxHops;
     this.rolloverEligible = eligible;
     return eligible;
+  }
+
+  stickyHopLimitReached(): { used: number; max: number } | undefined {
+    return this.hopLimitHit;
   }
 
   async rotate(excluded: ReadonlySet<string>): Promise<AntigravityApiKey | undefined> {

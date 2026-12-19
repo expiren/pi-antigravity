@@ -36,10 +36,13 @@ import {
 	resolveAccountRouting,
 	resolveImageSettings,
 	resolveMaxStickyHops,
+	resolveStreamMaxAccountChanges,
 } from "../src/settings.js";
 console.log("Running antigravity command dispatch & multi-tab TUI tests...");
 
 process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-antigravity-cmd-"));
+delete process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES;
+delete process.env.NOAGY_STREAM_MAX_ACCOUNT_CHANGES;
 
 // Root command: no arguments opens the interactive control center.
 expect(parseAntigravitySubcommand("")).toEqual({ action: "dashboard" });
@@ -140,9 +143,11 @@ const doctorReport = formatDoctorReport(doctorSnapshot);
 expect(doctorReport).toContain("linked=0");
 expect(doctorReport).toContain("routingMode=");
 expect(doctorReport).toContain("maxStickyHops=");
+expect(doctorReport).toContain("streamMaxAccountChanges=");
 const doctorTab = formatDoctorTab(doctorSnapshot);
 expect(doctorTab).toContain("linked=0");
 expect(doctorTab).toContain("Routing");
+expect(doctorTab).toContain("streamMaxAccountChanges=");
 setLastError(undefined);
 setHealthSelection({
 	selectedAccount: "none",
@@ -476,37 +481,61 @@ settingsComp.handleInput("j");
 settingsComp.handleInput("+");
 expect(resolveMaxStickyHops()).toBe(3);
 
-// Row 2 (imageAccountRouting): Space cycles sticky-separate -> shared
+expect(settingsComp.render(120).join("\n")).toContain("Stream max account changes");
+expect(settingsComp.render(120).join("\n")).toContain("(auto)");
+
+// Row 2 (streamMaxAccountChanges): '+' increments auto (3) -> 4 and persists override
+settingsComp.handleInput("j");
+settingsComp.handleInput("+");
+expect(settingsComp.render(120).join("\n")).not.toContain("(auto)");
+expect(settingsComp.render(120).join("\n")).toContain("Stream max account changes");
+const prevStreamEnv = process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES;
+try {
+	process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES = "9";
+	settingsComp.invalidate();
+	expect(settingsComp.render(120).join("\n")).toContain(
+		"(env: ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES=9)",
+	);
+	settingsComp.handleInput("-");
+	expect(settingsComp.render(120).join("\n")).toContain(
+		"ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES takes precedence",
+	);
+} finally {
+	if (prevStreamEnv === undefined) delete process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES;
+	else process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES = prevStreamEnv;
+}
+
+// Row 3 (imageAccountRouting): Space cycles sticky-separate -> shared
 settingsComp.handleInput("j");
 settingsComp.handleInput(" ");
 expect(resolveImageSettings().imageAccountRouting).toBe("shared");
 
-// Row 3 (imageSwitchOnQuota): Space toggles true -> false
+// Row 4 (imageSwitchOnQuota): Space toggles true -> false
 settingsComp.handleInput("j");
 settingsComp.handleInput(" ");
 expect(resolveImageSettings().imageSwitchOnQuota).toBe(false);
 
-// Row 4 (imageRetriesPerAccount): '+' increments 1 -> 2
+// Row 5 (imageRetriesPerAccount): '+' increments 1 -> 2
 settingsComp.handleInput("j");
 settingsComp.handleInput("+");
 expect(resolveImageSettings().imageRetriesPerAccount).toBe(2);
 
-// Row 5 (imageRetryDelayMs): '+' increments 1000 -> 1500
+// Row 6 (imageRetryDelayMs): '+' increments 1000 -> 1500
 settingsComp.handleInput("j");
 settingsComp.handleInput("+");
 expect(resolveImageSettings().imageRetryDelayMs).toBe(1500);
 
-// Row 6 (imageMaxAccountSwitches): '+' increments 5 -> 6
+// Row 7 (imageMaxAccountSwitches): '+' increments 5 -> 6
 settingsComp.handleInput("j");
 settingsComp.handleInput("+");
 expect(resolveImageSettings().imageMaxAccountSwitches).toBe(6);
 
-// Row 7 (imageAllowFallback): Space toggles false -> true
+// Row 8 (imageAllowFallback): Space toggles false -> true
 settingsComp.handleInput("j");
 settingsComp.handleInput(" ");
 expect(resolveImageSettings().imageAllowFallback).toBe(true);
 
-// Row 8 (imageActiveAccount): Enter resets imageActiveAccountId back to active
+// Row 9 (imageActiveAccount): Enter resets imageActiveAccountId back to active
 settingsComp.handleInput("j");
 settingsComp.handleInput("\r");
 expect(loadAccountStore(true).imageActiveAccountId).toBeUndefined();
@@ -515,6 +544,7 @@ expect(loadAccountStore(true).imageActiveAccountId).toBeUndefined();
 settingsComp.handleInput("R");
 expect(resolveAccountRouting().globalMode).toBe("sticky-failover");
 expect(resolveMaxStickyHops()).toBe(2);
+expect(resolveStreamMaxAccountChanges()).toBe(3);
 expect(resolveImageSettings()).toEqual({
 	imageAccountRouting: "sticky-separate",
 	imageSwitchOnQuota: true,

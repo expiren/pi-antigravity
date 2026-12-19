@@ -56,8 +56,12 @@ function writeSettings(path: string, settings: Settings): void {
 }
 
 export const MAX_STICKY_HOPS_MIN = 0;
-export const MAX_STICKY_HOPS_MAX = 20;
+export const MAX_STICKY_HOPS_MAX = 50;
 export const DEFAULT_MAX_STICKY_HOPS = 2;
+export const STREAM_MAX_ACCOUNT_CHANGES_MIN = 0;
+export const STREAM_MAX_ACCOUNT_CHANGES_MAX = 50;
+export const DEFAULT_STREAM_MAX_ACCOUNT_CHANGES = 3;
+
 
 export const IMAGE_ACCOUNT_ROUTING_MODES = ["sticky-separate", "shared", "active-only"] as const;
 export type ImageAccountRoutingMode = (typeof IMAGE_ACCOUNT_ROUTING_MODES)[number];
@@ -108,6 +112,7 @@ function sanitizeRoutingFields(settings: Settings): Settings {
     settings.accountRoutingOverrides !== undefined ||
     settings.imageActiveAccountId !== undefined ||
     settings.maxStickyHops !== undefined ||
+    settings.streamMaxAccountChanges !== undefined ||
     settings.imageAccountRouting !== undefined ||
     settings.imageSwitchOnQuota !== undefined ||
     settings.imageRetriesPerAccount !== undefined ||
@@ -137,6 +142,15 @@ function sanitizeRoutingFields(settings: Settings): Settings {
     const parsed = parseBoundedInt(next.maxStickyHops, MAX_STICKY_HOPS_MIN, MAX_STICKY_HOPS_MAX);
     if (parsed !== undefined) next.maxStickyHops = parsed;
     else delete next.maxStickyHops;
+  }
+  if (next.streamMaxAccountChanges !== undefined) {
+    const parsed = parseBoundedInt(
+      next.streamMaxAccountChanges,
+      STREAM_MAX_ACCOUNT_CHANGES_MIN,
+      STREAM_MAX_ACCOUNT_CHANGES_MAX,
+    );
+    if (parsed !== undefined) next.streamMaxAccountChanges = parsed;
+    else delete next.streamMaxAccountChanges;
   }
   if (next.imageAccountRouting !== undefined) {
     const parsed = parseImageAccountRoutingMode(next.imageAccountRouting);
@@ -381,7 +395,7 @@ export function activeMaxStickyHopsEnvVar(): { name: string; value: string } | u
 
 /**
  * Sticky-failover per-request rollover hop limit:
- * `ANTIGRAVITY_MAX_STICKY_HOPS` env -> `pi-antigravity.json` `maxStickyHops` -> `2` (bounded 0..20).
+ * `ANTIGRAVITY_MAX_STICKY_HOPS` env -> `pi-antigravity.json` `maxStickyHops` -> `2` (bounded 0..50).
  */
 export function resolveMaxStickyHops(): number {
   const envEntry = activeMaxStickyHopsEnvVar();
@@ -414,6 +428,64 @@ export function setMaxStickyHops(hops: number | undefined): number {
     throw new Error(`Invalid maxStickyHops value: ${String(hops)}`);
   }
   updateAntigravitySettings({ maxStickyHops: clamped });
+  return clamped;
+}
+
+export function activeStreamMaxAccountChangesEnvVar(): { name: string; value: string } | undefined {
+  const primary = process.env.ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES;
+  if (primary !== undefined && primary.trim() !== "") {
+    return { name: "ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES", value: primary.trim() };
+  }
+  const legacy = process.env.NOAGY_STREAM_MAX_ACCOUNT_CHANGES;
+  if (legacy !== undefined && legacy.trim() !== "") {
+    return { name: "NOAGY_STREAM_MAX_ACCOUNT_CHANGES", value: legacy.trim() };
+  }
+  return undefined;
+}
+
+/**
+ * Per-stream account-change budget:
+ * `ANTIGRAVITY_STREAM_MAX_ACCOUNT_CHANGES` env -> `pi-antigravity.json` `streamMaxAccountChanges` -> `max(3, resolveMaxStickyHops())` (bounded 0..50).
+ */
+export function resolveStreamMaxAccountChanges(): number {
+  const envEntry = activeStreamMaxAccountChangesEnvVar();
+  if (envEntry) {
+    const parsedEnv = /^\d+$/.test(envEntry.value)
+      ? parseBoundedInt(
+          envEntry.value,
+          STREAM_MAX_ACCOUNT_CHANGES_MIN,
+          STREAM_MAX_ACCOUNT_CHANGES_MAX,
+        )
+      : undefined;
+    return parsedEnv ?? DEFAULT_STREAM_MAX_ACCOUNT_CHANGES;
+  }
+  try {
+    const saved = parseBoundedInt(
+      loadAntigravitySettings().streamMaxAccountChanges,
+      STREAM_MAX_ACCOUNT_CHANGES_MIN,
+      STREAM_MAX_ACCOUNT_CHANGES_MAX,
+    );
+    if (saved !== undefined) return saved;
+  } catch {
+    // Unreadable settings fall back cleanly here; store callers surface corruption.
+  }
+  return Math.max(DEFAULT_STREAM_MAX_ACCOUNT_CHANGES, resolveMaxStickyHops());
+}
+
+export function setStreamMaxAccountChanges(limit: number | undefined): number {
+  if (limit === undefined) {
+    updateAntigravitySettings({ streamMaxAccountChanges: undefined });
+    return Math.max(DEFAULT_STREAM_MAX_ACCOUNT_CHANGES, resolveMaxStickyHops());
+  }
+  const clamped = parseBoundedInt(
+    limit,
+    STREAM_MAX_ACCOUNT_CHANGES_MIN,
+    STREAM_MAX_ACCOUNT_CHANGES_MAX,
+  );
+  if (clamped === undefined) {
+    throw new Error(`Invalid streamMaxAccountChanges value: ${String(limit)}`);
+  }
+  updateAntigravitySettings({ streamMaxAccountChanges: clamped });
   return clamped;
 }
 
@@ -495,6 +567,7 @@ export function resetRuntimeSettings(): void {
     accountRouting: undefined,
     accountRoutingOverrides: undefined,
     maxStickyHops: undefined,
+    streamMaxAccountChanges: undefined,
     imageAccountRouting: undefined,
     imageSwitchOnQuota: undefined,
     imageRetriesPerAccount: undefined,

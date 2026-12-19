@@ -57,6 +57,7 @@ export interface CredentialSource {
   prepare?(runtimeModel: string, projectId: string): Promise<AntigravityApiKey>;
   identity?(): string | undefined;
   selectedAccountId?(): string | undefined;
+  stickyHopLimitReached?(): { used: number; max: number } | undefined;
   failed?(observation: CredentialFailure): Promise<boolean>;
   succeeded?(): Promise<void>;
   release?(): Promise<void>;
