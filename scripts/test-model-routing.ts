@@ -21,6 +21,7 @@ import {
   getMaxOutputTokens,
   getAntigravityRequestModelId,
   getFallbackRuntimeModel,
+  getThinkingConfig,
 } from "../src/models/index.js";
 import {
   buildRequest,
@@ -928,18 +929,55 @@ for (const [reasoning, thinkingBudget, runtime] of [
 const heliumModel = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-helium")! as Model<Api>;
 assert.equal(heliumModel.contextWindow, 524288);
 assert.equal(heliumModel.maxTokens, 262144);
-for (const [reasoning, thinkingBudget, runtime] of [
-  ["off", 0, "gemini-helium-low"],
-  ["low", 1000, "gemini-helium-low"],
-  ["medium", 4000, "gemini-helium-medium"],
-  ["high", -1, "gemini-helium-high"],
-  ["xhigh", -1, "gemini-helium-xhigh"],
+for (const [reasoning, thinkingLevel, runtime] of [
+  ["off", "LOW", "gemini-helium-low"],
+  ["low", "LOW", "gemini-helium-low"],
+  ["medium", "MEDIUM", "gemini-helium-medium"],
+  ["high", "HIGH", "gemini-helium-high"],
+  ["xhigh", 100, "gemini-helium-xhigh"],
 ] as const) {
   const req = buildRequest(heliumModel, dummyContext, "test-proj", { reasoning }, runtime);
-  assert.equal(req.request.generationConfig?.thinkingConfig?.thinkingBudget, thinkingBudget);
-  assert.equal(req.request.generationConfig?.thinkingConfig?.includeThoughts, reasoning !== "off");
-  assert.equal(req.request.generationConfig?.maxOutputTokens, 262144);
+  const genConfig = req.request.generationConfig!;
+  assert.deepEqual(Object.keys(genConfig), ["maxOutputTokens", "thinkingConfig"]);
+  assert.deepEqual(genConfig.thinkingConfig, { includeThoughts: true, thinkingLevel });
+  assert.equal("thinkingBudget" in genConfig.thinkingConfig!, false);
+  assert.equal(genConfig.maxOutputTokens, 262144);
 }
+const hydrogenRoutingModel = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-hydrogen")! as Model<Api>;
+for (const [reasoning, thinkingLevel, runtime] of [
+  ["off", "LOW", "gemini-4-hydrogen-low"],
+  ["low", "LOW", "gemini-4-hydrogen-low"],
+  ["medium", "MEDIUM", "gemini-4-hydrogen-medium"],
+  ["high", "HIGH", "gemini-4-hydrogen-high"],
+  ["xhigh", 100, "gemini-4-hydrogen-xhigh"],
+] as const) {
+  const req = buildRequest(hydrogenRoutingModel, dummyContext, "test-proj", { reasoning }, runtime);
+  const genConfig = req.request.generationConfig!;
+  assert.deepEqual(Object.keys(genConfig), ["maxOutputTokens", "thinkingConfig"]);
+  assert.deepEqual(genConfig.thinkingConfig, { includeThoughts: true, thinkingLevel });
+  assert.equal("thinkingBudget" in genConfig.thinkingConfig!, false);
+  assert.equal(genConfig.maxOutputTokens, 262144);
+}
+assert.equal(getThinkingConfig("gemini-helium", undefined), undefined);
+assert.equal(getThinkingConfig("gemini-helium", "off"), undefined);
+assert.equal(getThinkingConfig("gemini-4-hydrogen", undefined), undefined);
+assert.equal(getThinkingConfig("gemini-4-hydrogen", "off"), undefined);
+assert.deepEqual(getThinkingConfig("gemini-helium-disabled", "off"), {
+  includeThoughts: false,
+  thinkingBudget: 0,
+});
+assert.deepEqual(getThinkingConfig("gemini-4-hydrogen-disabled", "off"), {
+  includeThoughts: false,
+  thinkingBudget: 0,
+});
+assert.deepEqual(getThinkingConfig("gemini-helium-high", undefined), {
+  includeThoughts: true,
+  thinkingLevel: "HIGH",
+});
+assert.deepEqual(getThinkingConfig("gemini-4-hydrogen-xhigh", "off"), {
+  includeThoughts: true,
+  thinkingLevel: 100,
+});
 
 const flash37Model = { ...model, id: "gemini-3.7-flash", maxTokens: 65536 };
 const flash37 = buildRequest(flash37Model, dummyContext, "test-proj", { reasoning: "high" }, "gemini-3.7-flash-high");

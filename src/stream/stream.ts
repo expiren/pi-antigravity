@@ -1189,14 +1189,14 @@ export function buildRequest(
 
 	const generationConfig: GeminiGenerationConfig = {};
 	if (options.temperature !== undefined) generationConfig.temperature = options.temperature;
-	const thinking = getThinkingConfig(runtimeModel, options.reasoning ?? "off");
-	if (thinking) generationConfig.thinkingConfig = thinking;
 	const maxAllowed = getMaxOutputTokens(model.id, runtimeModel);
 	if (options.maxTokens !== undefined) {
 		generationConfig.maxOutputTokens = Math.min(options.maxTokens, maxAllowed);
 	} else {
 		generationConfig.maxOutputTokens = Math.min(maxAllowed, model.maxTokens || maxAllowed);
 	}
+	const thinking = getThinkingConfig(runtimeModel, options.reasoning ?? "off");
+	if (thinking) generationConfig.thinkingConfig = thinking;
 	if (runtimeModel.startsWith("claude-")) {
 		generationConfig.maxOutputTokens = Math.min(
 			generationConfig.maxOutputTokens,
@@ -1208,7 +1208,11 @@ export function buildRequest(
 		) {
 			throw new Error("Claude maxTokens must be a positive integer within the model output limit.");
 		}
-		if (thinking?.includeThoughts && generationConfig.maxOutputTokens <= thinking.thinkingBudget) {
+		if (
+			thinking?.includeThoughts &&
+			"thinkingBudget" in thinking &&
+			generationConfig.maxOutputTokens <= thinking.thinkingBudget
+		) {
 			throw new Error(
 				`Claude maxTokens=${generationConfig.maxOutputTokens} must exceed thinking budget ${thinking.thinkingBudget}. Next: raise options.maxTokens or model.maxTokens to at least ${thinking.thinkingBudget + 1} (runtime maximum ${maxAllowed}), or explicitly disable reasoning on a model that supports it.`,
 			);

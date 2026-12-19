@@ -476,6 +476,20 @@ export function getThinkingConfig(
       thinkingBudget: effort === "high" || effort === "xhigh" ? 10_001 : 1_001,
     };
   }
+  if (modelId.startsWith("gemini-helium") || modelId.startsWith("gemini-4-")) {
+    if (modelId.endsWith("-disabled")) return { includeThoughts: false, thinkingBudget: 0 };
+    let thinkingLevel: "LOW" | "MEDIUM" | "HIGH" | 100 | undefined;
+    if (effort === "xhigh") thinkingLevel = 100;
+    else if (effort === "high") thinkingLevel = "HIGH";
+    else if (effort === "medium") thinkingLevel = "MEDIUM";
+    else if (effort === "low" || effort === "minimal") thinkingLevel = "LOW";
+    else if (modelId.endsWith("-xhigh")) thinkingLevel = 100;
+    else if (modelId.endsWith("-high")) thinkingLevel = "HIGH";
+    else if (modelId.endsWith("-medium")) thinkingLevel = "MEDIUM";
+    else if (modelId.endsWith("-low")) thinkingLevel = "LOW";
+    if (thinkingLevel === undefined) return undefined;
+    return { includeThoughts: true, thinkingLevel };
+  }
   if (modelId.startsWith("gemini-")) {
     if (!effort || effort === "off") return { includeThoughts: false, thinkingBudget: 0 };
     const thinkingBudget =

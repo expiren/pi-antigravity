@@ -50,7 +50,7 @@ import {
 import { healthScope } from "../src/health/scope.js";
 import { HealthPoolError } from "../src/health/selection.js";
 import { HealthStore } from "../src/health/store.js";
-import { getModelEnum } from "../src/models/models.js";
+import { getModelEnum, getThinkingConfig } from "../src/models/models.js";
 import {
   AccountCredentialSource,
   listAccountRoutingOverrides,
@@ -239,6 +239,79 @@ describe("agy 1.6.1 wire alignment", () => {
       "userAgent",
       "requestType",
     ]);
+  });
+  it("emits agy 1.6.1 thinkingLevel configs and maxOutputTokens-first key order for helium and gemini-4", () => {
+    const context: Context = {
+      messages: [{ role: "user", content: "hi", timestamp: 1700000000000 }],
+    };
+    const heliumModel: Model<Api> = {
+      ...testModel,
+      id: "gemini-helium",
+      name: "Gemini Helium",
+      contextWindow: 524_288,
+      maxTokens: 262_144,
+    };
+    for (const [model, runtime, reasoning, expectedLevel] of [
+      [heliumModel, "gemini-helium-low", "low", "LOW"],
+      [heliumModel, "gemini-helium-medium", "medium", "MEDIUM"],
+      [heliumModel, "gemini-helium-high", "high", "HIGH"],
+      [heliumModel, "gemini-helium-xhigh", "xhigh", 100],
+      [testModel, "gemini-4-hydrogen-low", "low", "LOW"],
+      [testModel, "gemini-4-hydrogen-medium", "medium", "MEDIUM"],
+      [testModel, "gemini-4-hydrogen-high", "high", "HIGH"],
+      [testModel, "gemini-4-hydrogen-xhigh", "xhigh", 100],
+    ] as const) {
+      const req = buildRequest(model, context, "aicode-consumers", { reasoning }, runtime);
+      const genConfig = req.request.generationConfig!;
+      expect(Object.keys(genConfig)).toEqual(["maxOutputTokens", "thinkingConfig"]);
+      expect(genConfig.maxOutputTokens).toBe(262_144);
+      expect(genConfig.thinkingConfig).toEqual({
+        includeThoughts: true,
+        thinkingLevel: expectedLevel,
+      });
+      expect("thinkingBudget" in genConfig.thinkingConfig!).toBe(false);
+    }
+    // Suffixed runtime IDs preserve their level when effort is omitted or "off".
+    for (const [runtime, expectedLevel] of [
+      ["gemini-helium-low", "LOW"],
+      ["gemini-helium-medium", "MEDIUM"],
+      ["gemini-helium-high", "HIGH"],
+      ["gemini-helium-xhigh", 100],
+      ["gemini-4-hydrogen-low", "LOW"],
+      ["gemini-4-hydrogen-xhigh", 100],
+    ] as const) {
+      expect(getThinkingConfig(runtime, undefined)).toEqual({
+        includeThoughts: true,
+        thinkingLevel: expectedLevel,
+      });
+      expect(getThinkingConfig(runtime, "off")).toEqual({
+        includeThoughts: true,
+        thinkingLevel: expectedLevel,
+      });
+      const req = buildRequest(testModel, context, "aicode-consumers", {}, runtime);
+      expect(req.request.generationConfig?.thinkingConfig).toEqual({
+        includeThoughts: true,
+        thinkingLevel: expectedLevel,
+      });
+      expect("thinkingBudget" in req.request.generationConfig!.thinkingConfig!).toBe(false);
+    }
+    // Unsuffixed helium/gemini-4 with off/undefined omit thinkingConfig completely.
+    for (const unsuffixed of ["gemini-helium", "gemini-4-hydrogen"]) {
+      expect(getThinkingConfig(unsuffixed, undefined)).toBeUndefined();
+      expect(getThinkingConfig(unsuffixed, "off")).toBeUndefined();
+      const req = buildRequest(testModel, context, "aicode-consumers", { reasoning: "off" }, unsuffixed);
+      expect(req.request.generationConfig?.thinkingConfig).toBeUndefined();
+      expect("thinkingConfig" in req.request.generationConfig!).toBe(false);
+    }
+    // Disabled variants retain thinkingBudget: 0.
+    expect(getThinkingConfig("gemini-helium-disabled", "off")).toEqual({
+      includeThoughts: false,
+      thinkingBudget: 0,
+    });
+    expect(getThinkingConfig("gemini-4-hydrogen-disabled", "off")).toEqual({
+      includeThoughts: false,
+      thinkingBudget: 0,
+    });
   });
 
   it("keeps cascadeId, trajectoryId, and signed int64 sessionId stable across turns while advancing step/request_id", () => {
